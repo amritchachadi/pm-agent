@@ -7,6 +7,16 @@ from pm_agent.config import Limits
 from pm_agent.models import Instrument, ThesisMemo
 
 _STOP_BASED = {"stock", "micro_future"}
+_OPTION_BASED = {"long_call", "long_put", "call_debit_spread", "put_debit_spread"}
+_KINDS = {
+    "stock": {"STK"},
+    "micro_future": {"FUT"},
+    "long_call": {"OPT", "FOP"},
+    "long_put": {"OPT", "FOP"},
+    "call_debit_spread": {"SPREAD"},
+    "put_debit_spread": {"SPREAD"},
+}
+_MIN_PER_UNIT_USD = 0.01
 _EPS = 1e-9
 
 
@@ -41,6 +51,16 @@ def size_trade(
         return _zero("risk budget is zero")
     mult = instrument.multiplier
 
+    allowed = _KINDS.get(memo.expression)
+    if allowed is None:
+        return _zero(f"unsupported expression {memo.expression}")
+    if instrument.kind not in allowed:
+        return _zero(
+            f"instrument kind {instrument.kind} does not match expression {memo.expression}"
+        )
+    if memo.expression == "stock" and mult != 1:
+        return _zero("stock multiplier must be 1")
+
     if memo.expression in _STOP_BASED:
         if not _ok(memo.entry):
             return _zero("entry price is invalid")
@@ -49,12 +69,20 @@ def size_trade(
         if memo.stop <= 0 or memo.stop >= memo.entry:
             return _zero(f"stop {memo.stop:.2f} must be below entry {memo.entry:.2f} (long only)")
         per_unit = (memo.entry - memo.stop) * mult
-    else:
+    elif memo.expression in _OPTION_BASED:
         if not _ok(memo.max_loss_per_unit):
             return _zero("max loss per unit is required and must be positive")
         per_unit = memo.max_loss_per_unit * mult  # type: ignore[operator]
 
-    qty = _floor(budget / per_unit)
+    else:
+        return _zero(f"unsupported expression {memo.expression}")
+
+    if not math.isfinite(per_unit) or per_unit < _MIN_PER_UNIT_USD:
+        return _zero(f"risk per unit {per_unit:.4f} is below the 0.01 USD minimum")
+    ratio = budget / per_unit
+    if not math.isfinite(ratio):
+        return _zero("risk per unit is too small to size")
+    qty = _floor(ratio)
     if qty < 1:
         return _zero(f"risk per contract {per_unit:.2f} > budget {budget:.2f}")
 
@@ -74,4 +102,4 @@ def size_trade(
     else:
         exposure = qty * per_unit
 
-    return SizeResult(qty, qty * per_unit, exposure, None)
+    return SizeResult(qty, round(qty * per_unit, 2), round(exposure, 2), None)
