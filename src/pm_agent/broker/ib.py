@@ -81,6 +81,9 @@ _OI_WAIT_S = 4.0
 STOP_CANCEL_TIMEOUT_S = 10.0  # how long place_exit waits for IB to confirm a stop cancel
 OCA_REDUCE_WITH_BLOCK = 2  # IB ocaType: a fill on one order reduces the others
 _PLACE_STOP_KINDS = {"STK", "FUT", "FOP"}
+# IB documents ocaType 2 as "reduce with block", possibly proportionally: a trim could
+# then leave part of the position without a stop. Off until verified on paper.
+TRIMS_ENABLED = False
 
 
 # --- small helpers ----------------------------------------------------------------------
@@ -655,12 +658,14 @@ class IBBroker:
             if t.order.orderRef == raw_ref:
                 raise RuntimeError(f"an open order with ref {raw_ref} already exists")
 
-    def _lock(self, order_ref: str) -> asyncio.Lock:
-        """One lock per proposal order_ref, so two concurrent calls for the same ref
-        cannot both pass the duplicate check."""
-        return self._locks.setdefault(order_ref, asyncio.Lock())
+    def _lock(self, key: Any) -> asyncio.Lock:
+        """One lock per proposal order_ref (duplicate checks) and one per Instrument
+        (anything that reads and replaces that instrument's stops). Order: ref lock
+        first, instrument lock last, so there is no lock cycle."""
+        return self._locks.setdefault(key, asyncio.Lock())
 
     async def _held_qty(self, inst: Instrument) -> float:
+        """Whole held position (agent + owner's manual shares) from the portfolio."""
         total = 0.0
         for it in self._ib.portfolio(self._account):
             qty = _num(it.position)
@@ -673,20 +678,34 @@ class IBBroker:
                 continue
         return total
 
-    async def _await_cancel(self, trade: Trade) -> None:
+    async def _agent_stops(self, inst: Instrument) -> list[OpenOrder]:
+        return [o for o in await self.open_orders()
+                if o.kind == "stop" and o.instrument == inst and is_agent_ref(o.order_ref)]
+
+    async def _await_cancels(self, trades: list[Trade]) -> None:
+        """Wait for every cancel with one shared deadline."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._cancel_timeout_s
-        oid = trade.order.orderId
-        while True:
-            st = trade.orderStatus
-            if (_num(st.filled) or 0) > 0 or trade.fills or st.status == OrderStatus.Filled:
-                raise ExitAborted(f"stop {oid} has fills; exit not sent")
-            if st.status in (OrderStatus.Cancelled, OrderStatus.ApiCancelled):
+        pending = list(trades)
+        while pending:
+            for t in list(pending):
+                st = t.orderStatus
+                if (_num(st.filled) or 0) > 0 or t.fills or st.status == OrderStatus.Filled:
+                    raise ExitAborted(
+                        f"stop {t.order.orderId} filled (partly) while being cancelled; exit "
+                        "not sent. The stop may be gone: re-read open orders and re-arm "
+                        "with place_stop"
+                    )
+                if st.status in (OrderStatus.Cancelled, OrderStatus.ApiCancelled):
+                    pending.remove(t)
+            if not pending:
                 return
             if loop.time() >= deadline:
+                ids = [t.order.orderId for t in pending]
                 raise ExitAborted(
-                    f"cancel of stop {oid} not confirmed within {self._cancel_timeout_s:g}s "
-                    f"(status {st.status}); exit not sent, stop state must be re-checked"
+                    f"cancel of stop(s) {ids} not confirmed within {self._cancel_timeout_s:g}s; "
+                    "exit not sent. Stop state must be re-checked (re-read open orders, "
+                    "re-arm with place_stop if gone)"
                 )
             await asyncio.sleep(0.05)
 
@@ -704,11 +723,12 @@ class IBBroker:
     async def place_exit(self, p: Proposal) -> list[int]:
         """See ``Broker.place_exit``: [exit_id] or [exit_id, new_stop_id]."""
         self._guard_mode("place_exit")
-        async with self._lock(p.order_ref):
+        if p.kind == "trim" and not TRIMS_ENABLED:
+            raise ExitAborted("trims disabled until OCA reduce semantics are verified on paper")
+        async with self._lock(p.order_ref), self._lock(p.instrument):
             self._refuse_duplicate(role_order_ref(p.order_ref, "exit"))
             c = await self._contract(p.instrument)
-            stops = [o for o in await self.open_orders()
-                     if o.kind == "stop" and o.instrument == p.instrument]
+            stops = await self._agent_stops(p.instrument)
             if not stops:
                 order = build_exit_order(p, self._ib.client.getReqId)
                 self._ib.placeOrder(c, order)
@@ -719,39 +739,56 @@ class IBBroker:
             prices = {s.price for s in stops}
             if len(prices) != 1 or None in prices:
                 raise ExitAborted(f"working stops disagree on price {sorted(map(str, prices))}")
-            entry_ref = stops[0].order_ref
-            async with self._lock(entry_ref):
-                held = await self._held_qty(p.instrument)
-                try:
-                    exit_o, stop_o = build_protected_exit(
-                        p, entry_ref, stops[0].price, held, self._ib.client.getReqId  # type: ignore[arg-type]
-                    )
-                except ValueError as e:
-                    raise ExitAborted(str(e)) from e
-                trades = [self._open_trade(s.ib_order_id) for s in stops]
-                for t in trades:
-                    self._ib.cancelOrder(t.order)
-                for t in trades:
-                    await self._await_cancel(t)
+            held = await self._held_qty(p.instrument)
+            # Agent coverage only: never protect (or sell) the owner's manual shares, and
+            # never trust a lagging portfolio beyond what our stops covered.
+            covered = min(abs(held), sum(s.qty - s.filled for s in stops))
+            try:
+                exit_o, stop_o = build_protected_exit(
+                    p, stops[0].order_ref, stops[0].price,  # type: ignore[arg-type]
+                    math.copysign(covered, held), self._ib.client.getReqId,
+                )
+            except ValueError as e:
+                raise ExitAborted(str(e)) from e
+            trades = [self._open_trade(s.ib_order_id) for s in stops]
+            for t in trades:
+                self._ib.cancelOrder(t.order)
+            await self._await_cancels(trades)
+            try:
                 self._ib.placeOrder(c, stop_o)
+            except Exception as e:
+                raise ExitAborted(
+                    f"stop cancelled but its replacement failed ({e}); position "
+                    f"{p.instrument.symbol} is UNPROTECTED: re-arm with place_stop"
+                ) from e
+            try:
                 self._ib.placeOrder(c, exit_o)
+            except Exception as e:
+                raise ExitAborted(
+                    f"replacement stop {stop_o.orderId} is working but the exit failed ({e})"
+                ) from e
         log.info("placed exit %s: %s with OCA stop %s", p.order_ref, exit_o.orderId, stop_o.orderId)
         return [exit_o.orderId, stop_o.orderId]
 
     async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
                          stop_price: float) -> int:
+        """Capped at the held qty minus what other agent stops already cover."""
         self._guard_mode("place_stop")
         if instrument.kind not in _PLACE_STOP_KINDS:
             raise ValueError(f"no broker stops for {instrument.kind}")
-        async with self._lock(entry_order_ref):
+        async with self._lock(entry_order_ref), self._lock(instrument):
             self._refuse_duplicate(role_order_ref(entry_order_ref, "stop"))
             held = await self._held_qty(instrument)
             if held == 0:
                 raise LookupError(f"no {instrument.symbol} position to protect")
-            if qty > abs(held):
-                raise ValueError(f"stop qty {qty} exceeds held {abs(held):g}")
-            order = build_stop_order(entry_order_ref, "SELL" if held > 0 else "BUY", qty,
-                                     stop_price, self._ib.client.getReqId)
+            side = "SELL" if held > 0 else "BUY"
+            covered = sum(s.qty - s.filled for s in await self._agent_stops(instrument)
+                          if s.side == side)
+            room = abs(held) - covered
+            if qty > room:
+                raise ValueError(f"stop qty {qty} exceeds uncovered held qty {max(room, 0):g}")
+            order = build_stop_order(entry_order_ref, side, qty, stop_price,
+                                     self._ib.client.getReqId)
             c = await self._contract(instrument)
             self._ib.placeOrder(c, order)
         log.info("placed stop %s: %s", entry_order_ref, order.orderId)

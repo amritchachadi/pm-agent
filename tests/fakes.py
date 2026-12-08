@@ -24,8 +24,10 @@ Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
 (PermissionError); place_entry refuses an order_ref that already has an open entry
 (RuntimeError); a bracket stop cannot fill before its parent has filled; place_exit with
 a working stop cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
-the stop has a fill), then opens a new stop for the full held qty plus the exit in one
-OCA group: a fill on either reduces the other.
+the stop has a fill), then opens a new stop for min(held, agent-stop coverage) plus the
+exit in one OCA group: a fill on either reduces the other. Trims raise ExitAborted
+unless ``FakeBroker(trims_enabled=True)``. place_stop is capped at held qty minus what
+other agent stops already cover.
 """
 
 from collections.abc import Awaitable, Callable
@@ -58,7 +60,8 @@ class FakeBroker:
     """
 
     def __init__(self, account: str = "DU123", nav: float = 10_000.0,
-                 mandate: Mandate | None = None) -> None:
+                 mandate: Mandate | None = None, trims_enabled: bool = False) -> None:
+        self.trims_enabled = trims_enabled  # mirrors ib.TRIMS_ENABLED (off by default)
         self.account = account
         self.nav = nav
         self.mandate = mandate
@@ -201,8 +204,11 @@ class FakeBroker:
         return ids
 
     async def place_exit(self, p: Proposal) -> list[int]:
-        """[exit_id] without a working stop; else [exit_id, new_stop_id] (OCA pair)."""
+        """[exit_id] without a working stop; else [exit_id, new_stop_id] (OCA pair).
+        The new stop covers min(held, what the cancelled agent stops covered)."""
         self._guard()
+        if p.kind == "trim" and not self.trims_enabled:
+            raise ExitAborted("trims disabled until OCA reduce semantics are verified on paper")
         if self._open(p.order_ref, "exit"):
             raise RuntimeError(f"an open exit with ref {p.order_ref} already exists")
         stops = [o for o in self._orders.values()
@@ -215,15 +221,16 @@ class FakeBroker:
         if len({o.price for o in stops}) != 1:
             raise ExitAborted("working stops disagree on price")
         held = self._held(p.instrument)
+        covered = min(abs(held), sum(o.qty - o.filled for o in stops))
         reduce_side = "SELL" if held > 0 else "BUY"
-        if held == 0 or p.side != reduce_side or p.qty > abs(held):
-            raise ExitAborted(f"{p.side} {p.qty} does not reduce a position of {held:g}")
+        if held == 0 or p.side != reduce_side or p.qty > covered:
+            raise ExitAborted(f"{p.side} {p.qty} does not reduce agent-covered qty {covered:g}")
         if not self.stop_cancel_confirms:
             raise ExitAborted("cancel of stop not confirmed; exit not sent")
         for o in stops:
             await self.cancel(o.ib_order_id)
         self.placed_exits.append(p)
-        stop_id = self._new_order(stops[0].order_ref, p.instrument, reduce_side, abs(held),
+        stop_id = self._new_order(stops[0].order_ref, p.instrument, reduce_side, covered,
                                   "stop", stops[0].price)
         exit_id = self._new_order(p.order_ref, p.instrument, p.side, p.qty, "exit", p.limit_price)
         self._oca[stop_id], self._oca[exit_id] = exit_id, stop_id
@@ -242,10 +249,13 @@ class FakeBroker:
         held = self._held(instrument)
         if held == 0:
             raise LookupError(f"no {instrument.symbol} position to protect")
-        if qty > abs(held):
-            raise ValueError(f"stop qty {qty} exceeds held {abs(held):g}")
-        oid = self._new_order(entry_order_ref, instrument, "SELL" if held > 0 else "BUY", qty,
-                              "stop", stop_price)
+        side = "SELL" if held > 0 else "BUY"
+        covered = sum(o.qty - o.filled for o in self._orders.values()
+                      if o.kind == "stop" and o.instrument == instrument and o.side == side
+                      and is_agent_ref(o.order_ref))
+        if qty > abs(held) - covered:
+            raise ValueError(f"stop qty {qty} exceeds uncovered held qty {abs(held) - covered:g}")
+        oid = self._new_order(entry_order_ref, instrument, side, qty, "stop", stop_price)
         self.placed_stops.append((entry_order_ref, oid))
         return oid
 

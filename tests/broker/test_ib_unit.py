@@ -596,7 +596,7 @@ async def test_place_exit_aborts_when_stop_fills_during_cancel():
     ib = OrderStub(cancel="fill")
     held(ib)
     working_stop(ib)
-    with pytest.raises(ExitAborted, match="fills"):
+    with pytest.raises(ExitAborted, match="re-arm"):
         await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
     assert ib.placed == []
 
@@ -661,3 +661,92 @@ async def test_concurrent_place_entry_same_ref_places_once():
                                    return_exceptions=True)
     assert sum(isinstance(r, RuntimeError) for r in results) == 1
     assert len(ib.placed) == 2  # one parent + its stop
+
+
+# --- fix round 2: agent coverage, trims off, unprotected window, shared deadline --------
+
+async def test_replacement_stop_covers_agent_qty_not_manual_shares():
+    ib = OrderStub()
+    held(ib, qty=15)  # 10 agent + 5 the owner bought by hand
+    working_stop(ib, qty=10)
+    await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    (_, stop_o), _ = ib.placed
+    assert float(stop_o.totalQuantity) == 10
+
+
+async def test_exit_oversell_checked_against_agent_coverage():
+    ib = OrderStub()
+    held(ib, qty=15)
+    working_stop(ib, qty=10)
+    with pytest.raises(ExitAborted):
+        await IBBroker(Mandate(), ib=ib).place_exit(prop(**{**EXIT, "qty": 15}))
+    assert ib.placed == [] and ib.cancelled == []
+
+
+async def test_replacement_stop_capped_by_lagging_portfolio():
+    ib = OrderStub()
+    held(ib, qty=6)  # portfolio not yet updated / smaller than the stop
+    working_stop(ib, qty=10)
+    await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**{**EXIT, "qty": 6}))
+    (_, stop_o), _ = ib.placed
+    assert float(stop_o.totalQuantity) == 6
+
+
+async def test_place_stop_capped_by_other_agent_stops():
+    ib = OrderStub()
+    held(ib, qty=15)
+    working_stop(ib, qty=10)
+    broker = IBBroker(Mandate(), ib=ib)
+    with pytest.raises(ValueError):
+        await broker.place_stop("pm-other", STK, 6, 95.0)
+    await broker.place_stop("pm-other", STK, 5, 95.0)
+
+
+async def test_trims_disabled_by_default():
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib)
+    with pytest.raises(ExitAborted, match="trims disabled"):
+        await IBBroker(Mandate(), ib=ib).place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
+    assert ib.placed == [] and ib.cancelled == []
+
+
+async def test_trim_flow_when_enabled(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "TRIMS_ENABLED", True)
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib)
+    await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(
+        prop(**{**EXIT, "kind": "trim", "qty": 4}))
+    (_, stop_o), (_, exit_o) = ib.placed
+    assert float(stop_o.totalQuantity) == 10 and float(exit_o.totalQuantity) == 4
+
+
+async def test_replacement_stop_failure_reports_unprotected():
+    class FailingStop(OrderStub):
+        def placeOrder(self, contract, order):
+            if order.orderType == "STP":
+                raise RuntimeError("gateway rejected")
+            return super().placeOrder(contract, order)
+
+    ib = FailingStop()
+    held(ib)
+    working_stop(ib)
+    with pytest.raises(ExitAborted, match="UNPROTECTED"):
+        await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    assert ib.placed == []  # exit never sent
+
+
+async def test_multiple_stops_share_one_cancel_deadline():
+    import time
+
+    ib = OrderStub(cancel="never")
+    held(ib)
+    working_stop(ib, oid=7, qty=5)
+    working_stop(ib, oid=8, qty=5)
+    t0 = time.monotonic()
+    with pytest.raises(ExitAborted, match=r"\[7, 8\]"):
+        await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.3).place_exit(prop(**EXIT))
+    assert time.monotonic() - t0 < 0.55 and ib.cancelled == [7, 8] and ib.placed == []

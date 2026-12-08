@@ -157,7 +157,7 @@ async def test_exit_aborted_when_stop_has_fill():
 
 
 async def test_trim_keeps_full_stop_and_oca_reduces_it():
-    fb = FakeBroker()
+    fb = FakeBroker(trims_enabled=True)
     await _held(fb)
     exit_id, stop_id = await fb.place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
     assert fb.order(stop_id).qty == 10
@@ -188,3 +188,30 @@ async def test_place_stop_rearms():
         await fb.place_stop("pm-abc", STK, 6, 95.0)
     with pytest.raises(LookupError):
         await fb.place_stop("pm-zzz", Instrument(kind="STK", symbol="MSFT"), 1, 9.0)
+
+
+async def test_trims_disabled_by_default():
+    from pm_agent.broker.base import ExitAborted
+
+    fb = FakeBroker()
+    stop_id = await _held(fb)
+    with pytest.raises(ExitAborted, match="trims disabled"):
+        await fb.place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
+    assert fb.placed_exits == [] and fb.order(stop_id).qty == 10
+
+
+async def test_exit_with_manual_shares_protects_agent_qty_only():
+    from pm_agent.broker.base import ExitAborted
+    from pm_agent.models import Position
+
+    fb = FakeBroker()
+    await _held(fb)
+    fb.add_position(Position(instrument=STK, qty=15, avg_cost=100, market_value_usd=1500,
+                             risk_usd=1500))  # 5 manual shares on top of the agent's 10
+    with pytest.raises(ExitAborted):
+        await fb.place_exit(prop(**{**EXIT, "qty": 15}))
+    exit_id, stop_id = await fb.place_exit(prop(**EXIT))
+    assert fb.order(stop_id).qty == 10
+    with pytest.raises(ValueError):
+        await fb.place_stop("pm-other", STK, 6, 95.0)
+    assert await fb.place_stop("pm-other", STK, 5, 95.0)
