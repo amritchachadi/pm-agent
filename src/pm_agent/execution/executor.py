@@ -38,6 +38,20 @@ instrument); within ``expiry_force_days`` the close is sent without approval, th
 exception besides protective stops (spec §7). A forced close whose DAY order expired
 unfilled is reconciled to ``cancelled`` and forced again by the next sweep.
 
+One exit at a time per instrument: an exit, trim or expiry close is refused ("exit
+already in flight") while another agent exit order on the instrument is live or another
+exit proposal on it is working (or older and approved/executing); exits are serialized
+per instrument so two sent at once cannot both pass or both refuse. A same-id order
+(restart, or the forced expiry close's own earlier attempt) is adopted before this check.
+
+IB ending an agent entry or exit order (status Cancelled/ApiCancelled/Inactive) reaches
+``on_order_status``: an IB rejection (Inactive, or an IB error code on the order) makes
+the proposal ``failed``, any other cancel (the owner in TWS, a DAY order expiring)
+``cancelled``; fills are kept, a partly filled entry's stop is sized to its fill, an
+unfilled entry's orphan stop is cancelled, and the owner is always told. The agent's own
+entry cancels are remembered so their reports are not mistaken for these. At end of day
+a working entry with no live order (its status was never seen) is settled the same way.
+
 Notifications go to the owner for failures, fills and cancels; a failing notifier never
 breaks a flow.
 """
@@ -59,7 +73,9 @@ from pm_agent.broker.base import (
     OpenOrder,
     OrderUpdate,
     StopRole,
+    held_units,
     is_agent_ref,
+    is_rejection,
     stop_room,
 )
 from pm_agent.config import Settings
@@ -110,18 +126,7 @@ def _expiry(inst: Instrument) -> date | None:
 def _broker_held(inst: Instrument, positions: list[Position]) -> int:
     """Signed units the broker reports (agent + owner). A SPREAD (reported by IB as
     option legs) counts the complete spreads across its legs; mismatched legs count 0."""
-    if inst.kind != "SPREAD":
-        return int(sum(p.qty for p in positions if p.instrument == inst))
-    kind = "OPT" if inst.exchange == "SMART" else "FOP"
-    units: list[float] = []
-    for leg in inst.legs:
-        leg_inst = inst.model_copy(update={"kind": kind,
-                                           "legs": (leg.model_copy(update={"ratio": 1}),)})
-        units.append(sum(p.qty for p in positions if p.instrument == leg_inst) / leg.ratio)
-    if not units or not (all(u > 0 for u in units) or all(u < 0 for u in units)):
-        return 0
-    n = int(min(abs(u) for u in units))
-    return n if units[0] > 0 else -n
+    return int(held_units(inst, lambda i: sum(p.qty for p in positions if p.instrument == i)))
 
 
 def _cap(agent: int, broker: int) -> int:
@@ -152,6 +157,7 @@ class Executor:
         self._exit_stops: dict[str, tuple[int, float]] = {}  # exit id -> (OCA stop, qty)
         self._stop_px: dict[int, float] = {}  # last seen price of agent stops
         self._rearm_locks: dict[str, asyncio.Lock] = {}
+        self._exit_locks: dict[str, asyncio.Lock] = {}  # instrument -> one exit at a time
         self._rearms: dict[str, list[datetime]] = {}  # entry ref -> re-arm attempt times
         self._cancel_lock = asyncio.Lock()  # eod_cancel and /halt never overlap
 
@@ -280,19 +286,28 @@ class Executor:
                     return
                 ids = await self._broker.place_entry(p)
             elif p.kind in _EXIT_KINDS:
-                sized = await self._exit_ready(p, orders)
-                if isinstance(sized, str):
-                    await self._fail(p, sized)
-                    return
-                p = sized
-                orders = await self._broker.open_orders()
-                stops = [o for o in orders if o.kind == "stop" and o.instrument == p.instrument
-                         and is_agent_ref(o.order_ref)]
-                # The broker cancels these itself before sending the exit.
-                self._own_cancels.update(o.ib_order_id for o in stops)
-                ids = await self._broker.place_exit(p)
-                if len(ids) == 2:
-                    self._exit_stops[p.id] = (ids[1], sum(o.qty - o.filled for o in stops))
+                # One exit at a time per instrument: the next one sees this one working.
+                lock = self._exit_locks.setdefault(p.instrument.model_dump_json(),
+                                                   asyncio.Lock())
+                async with lock:
+                    sized = await self._exit_ready(p, await self._broker.open_orders())
+                    if isinstance(sized, str):
+                        await self._fail(p, sized)
+                        return
+                    p = sized
+                    orders = await self._broker.open_orders()
+                    stops = [o for o in orders if o.kind == "stop"
+                             and o.instrument == p.instrument and is_agent_ref(o.order_ref)]
+                    # The broker cancels these itself before sending the exit.
+                    self._own_cancels.update(o.ib_order_id for o in stops)
+                    ids = await self._broker.place_exit(p)
+                    if len(ids) == 2:
+                        self._exit_stops[p.id] = (ids[1], sum(o.qty - o.filled for o in stops))
+                    self._store.log_event("order_placed", {"id": p.id, "kind": p.kind,
+                                                           "orders": ids})
+                    self._store.transition(p.id, {"executing"}, "working",
+                                           note=f"orders {ids}")
+                return
             else:
                 raise NotImplementedError(f"{p.kind} proposals are not executed")
         except ExitAborted as e:
@@ -330,6 +345,10 @@ class Executor:
         path: waits for the cancel, resizes the stop to the final fill), then size the
         exit to what the agent holds. Returns the (re-sized) proposal, or why not to send."""
         inst = p.instrument
+        busy = self._exit_in_flight(p, orders)
+        if busy is not None:
+            self._store.log_event("exit_refused", {"id": p.id, "why": busy})
+            return f"exit already in flight on {inst.symbol} ({busy}); not sent"
 
         def working(os: list[OpenOrder]) -> list[OpenOrder]:
             return [o for o in os if o.kind == "entry" and o.instrument == inst
@@ -351,6 +370,24 @@ class Executor:
             p = p.model_copy(update={"qty": abs(held)})
             self._store.save_proposal(p)
         return p
+
+    def _exit_in_flight(self, p: Proposal, orders: list[OpenOrder]) -> str | None:
+        """Why another agent exit on ``p``'s instrument may still sell, else None: a live
+        agent exit order (any proposal but ``p``'s own, which ``_run`` adopts), a working
+        exit/trim/expiry close, or an older one approved or executing (it goes first).
+        Every exit is sized to the whole agent holding, so a second one could oversell.
+        Called under the instrument's exit lock: of two exits sent at once, the second
+        sees the first working, so they cannot both refuse each other."""
+        for o in orders:
+            if (o.kind == "exit" and o.instrument == p.instrument
+                    and is_agent_ref(o.order_ref) and o.order_ref != p.order_ref):
+                return f"agent exit order {o.ib_order_id} is live"
+        for q in self._store.list_proposals({"approved", "executing", "working"}):
+            if q.id == p.id or q.kind not in _EXIT_KINDS or q.instrument != p.instrument:
+                continue
+            if q.state == "working" or q.created_at < p.created_at:
+                return f"{q.kind} {q.id[:8]} is {q.state}"
+        return None
 
     async def _recheck_stops(self, stops: list[OpenOrder]) -> None:
         """After a failed exit the old stops may or may not be live: restore the cover if
@@ -619,9 +656,18 @@ class Executor:
             await self._cover(inst, "no live stop at reconcile", shrink=True)
 
     async def on_order_status(self, u: OrderUpdate) -> None:
-        if u.kind != "stop" or u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):
+        if u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):
             return
         if u.ib_order_id in self._own_cancels:
+            return
+        if u.kind != "stop":
+            try:
+                await self._order_ended(u)
+            except Exception as e:  # a status callback never raises
+                log.exception("handling %s of order %s failed", u.status, u.ib_order_id)
+                await self._notify(f"Agent {u.kind} order {u.ib_order_id} ({u.order_ref}) "
+                                   f"{u.status} at IB; handling it failed "
+                                   f"({type(e).__name__}: {e}). Check it in TWS.")
             return
         entry = self._store.get_proposal(_proposal_id(u.order_ref))
         self._store.log_event("stop_lost", {"ref": u.order_ref, "order": u.ib_order_id,
@@ -633,6 +679,76 @@ class Executor:
         price = self._stop_px.get(u.ib_order_id, entry.stop_price)
         await self._cover(entry.instrument, f"stop {u.ib_order_id} {u.status}",
                           price_hint=price)
+
+    async def _order_ended(self, u: OrderUpdate) -> None:
+        """An agent entry or exit order ended at IB without filling in full: rejected
+        (Inactive, or an IB error: ``failed``) or cancelled outside the agent (the owner
+        in TWS, a DAY order expiring: ``cancelled``). Fills are kept; a partly filled
+        entry's stop is sized to the fill, an unfilled one's orphan stop is cancelled.
+        Always told to the owner (spec §7). The agent's own cancels never get here."""
+        p = self._store.get_proposal(_proposal_id(u.order_ref))
+        if p is None:
+            await self._notify(f"Agent {u.kind} order {u.ib_order_id} ({u.order_ref}) "
+                               f"{u.status} at IB, but its proposal is unknown")
+            return
+        role = "entry" if p.kind == "entry" else "exit"
+        if role != u.kind:
+            return
+        done = int(max(u.filled, self._filled(p.id, role)))
+        if done >= p.qty:
+            self._store.transition(p.id, {"executing", "working"}, "filled",
+                                   note=f"filled ({u.status} reported after the fill)")
+            return
+        rejected = is_rejection(u)
+        why = u.status + (f": {u.reason}" if u.reason else "")
+        word = "rejected" if rejected else "cancelled"
+        if not self._store.transition(p.id, {"executing", "working"},
+                                      "failed" if rejected else "cancelled",
+                                      note=f"{word} at IB ({why}); {done}/{p.qty} filled"):
+            return
+        self._store.log_event("order_ended", {"id": p.id, "order": u.ib_order_id,
+                                              "status": u.status, "error_code": u.error_code,
+                                              "reason": u.reason, "filled": done})
+        sym = p.instrument.symbol
+        head = (f"{'REJECTED by IB' if rejected else 'CANCELLED at IB'}: {p.kind} {p.side} "
+                f"{p.qty} {sym} ({p.id[:8]}) — {why}. {done}/{p.qty} filled")
+        if role == "exit":
+            self._exit_stops.pop(p.id, None)
+            await self._notify(f"{head}; the rest is still held and its stop stays live. "
+                               "Nothing more will be sold for it: re-propose or close by hand.")
+            return
+        stops = [o for o in await self._broker.open_orders()
+                 if o.kind == "stop" and o.order_ref == p.order_ref]
+        tail = await self._settle_entry(p, done, stops, word)
+        await self._notify(f"{head}; nothing more will be bought{tail}.")
+
+    async def _settle_entry(self, p: Proposal, final: int, stops: list[OpenOrder],
+                            tag: str) -> str:
+        """An entry whose order is gone with ``final`` units filled: cancel its orphan
+        stops at zero fill, else size its stop to ``final`` (re-armed if gone). Returns
+        a note for the owner's message."""
+        if final == 0:
+            self._own_cancels.update(s.ib_order_id for s in stops)
+            for s in stops:  # IB normally cancels the bracket child with its parent
+                with contextlib.suppress(LookupError):
+                    await self._broker.cancel(s.ib_order_id)
+            return ""
+        protected = p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None
+        if stops:
+            stop = stops[0]
+            price = stop.price if stop.price is not None else p.stop_price
+            live = {o.ib_order_id for o in await self._broker.open_orders()}
+            try:
+                if stop.ib_order_id not in live:
+                    raise LookupError(f"stop {stop.ib_order_id} gone")
+                await self._broker.modify_stop_qty(stop.ib_order_id, final)
+            except LookupError:
+                await self._cover(p.instrument, f"{tag}: stop gone after partial fill",
+                                  price_hint=price)
+        elif protected:
+            await self._cover(p.instrument, f"{tag}: no stop after partial fill",
+                              price_hint=p.stop_price)
+        return f", stop sized to {final}" if stops or protected else ""
 
     # -- end of day --------------------------------------------------------------------
 
@@ -654,6 +770,7 @@ class Executor:
             await self._notify(f"EOD exit reconcile skipped: could not read open orders "
                                f"({type(e).__name__}: {e})")
             return
+        await self._reconcile_entries(orders)
         await self._reconcile_exits(orders)
 
     async def cancel_working_entries(self, label: str = "HALT") -> int:
@@ -706,7 +823,13 @@ class Executor:
         self._store.log_event("eod_cancel", {"id": p.id, "order": entry.ib_order_id,
                                              "filled_before": entry.filled, "qty": p.qty,
                                              "label": label})
-        await self._broker.cancel(entry.ib_order_id)
+        # Our own cancel: its status report must not read as an outside cancel (I1).
+        self._own_cancels.add(entry.ib_order_id)
+        try:
+            await self._broker.cancel(entry.ib_order_id)
+        except BaseException:
+            self._own_cancels.discard(entry.ib_order_id)
+            raise
         # A fill can land while the cancel is in flight: decide on the final quantity only.
         if not await self._await_gone(entry.ib_order_id):
             await self._notify(f"{label} cancel of {sym} entry {entry.ib_order_id} not confirmed "
@@ -720,36 +843,43 @@ class Executor:
                                    note=f"filled while {tag} cancel was in flight")
             return
         if final == 0:
-            self._own_cancels.update(s.ib_order_id for s in stops)
-            for s in stops:  # IB cancels the bracket child with its parent
-                with contextlib.suppress(LookupError):
-                    await self._broker.cancel(s.ib_order_id)
+            await self._settle_entry(p, 0, stops, tag)
             if self._store.transition(p.id, {"working"}, "cancelled", note=f"{tag} unfilled"):
                 await self._notify(f"{label}: cancelled unfilled {p.side} {p.qty} {sym} "
                                    f"({p.id[:8]})")
             return
-        protected = p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None
-        if stops:
-            stop = stops[0]
-            price = stop.price if stop.price is not None else p.stop_price
-            live = {o.ib_order_id for o in await self._broker.open_orders()}
-            try:
-                if stop.ib_order_id not in live:
-                    raise LookupError(f"stop {stop.ib_order_id} gone")
-                await self._broker.modify_stop_qty(stop.ib_order_id, final)
-            except LookupError:
-                await self._cover(p.instrument, f"{tag}: stop gone after partial fill",
-                                  price_hint=price)
-        elif protected:
-            await self._cover(p.instrument, f"{tag}: no stop after partial fill",
-                              price_hint=p.stop_price)
+        tail = await self._settle_entry(p, final, stops, tag)
         if self._store.transition(p.id, {"working"}, "cancelled",
                                   note=f"partial {final}/{p.qty}"):
-            text = (f"{label}: cancelled the rest of {p.side} {p.qty} {sym} ({p.id[:8]}); "
-                    f"{final} filled")
-            if stops or protected:
-                text += f", stop sized to {final}"
-            await self._notify(text)
+            await self._notify(f"{label}: cancelled the rest of {p.side} {p.qty} {sym} "
+                               f"({p.id[:8]}); {final} filled{tail}")
+
+    async def _reconcile_entries(self, orders: list[OpenOrder]) -> None:
+        """Working entries with no live entry order at end of day: IB dropped the order
+        without a status reaching the agent (a rejection during an outage, or an eod
+        cancel confirmed late). Filled per the store ⇒ filled; partly ⇒ cancelled, its
+        stop sized to the fill; nothing filled ⇒ failed. Told to the owner."""
+        live = {o.order_ref for o in orders if o.kind == "entry"}
+        for p in self._store.list_proposals({"working"}):
+            if p.kind != "entry" or p.order_ref in live:
+                continue
+            done = int(self._filled(p.id, "entry"))
+            if done >= p.qty:
+                self._store.transition(p.id, {"working"}, "filled", note="filled (reconciled)")
+                continue
+            to: ProposalState = "cancelled" if done else "failed"
+            if not self._store.transition(p.id, {"working"}, to,
+                                          note=f"no live order at EOD; {done}/{p.qty} filled"):
+                continue
+            try:
+                stops = [o for o in orders if o.kind == "stop" and o.order_ref == p.order_ref]
+                tail = await self._settle_entry(p, done, stops, "eod")
+            except Exception as e:
+                log.exception("eod settle of %s failed", p.id)
+                tail = f"; sizing its stop FAILED ({type(e).__name__}: {e}), check it"
+            await self._notify(f"EOD: entry {p.side} {p.qty} {p.instrument.symbol} "
+                               f"({p.id[:8]}) has no live order at IB; {done}/{p.qty} filled, "
+                               f"recorded as {to}{tail}")
 
     async def _reconcile_exits(self, orders: list[OpenOrder]) -> None:
         """Working exit/trim/expiry_close proposals with no live order: the DAY order

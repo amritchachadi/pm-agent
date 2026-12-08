@@ -27,8 +27,9 @@ its ``cancel`` call before the cancel completes: the IB race at end of day.
 
 Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
 (PermissionError); place_entry refuses an order_ref that already has an open entry
-(RuntimeError); a bracket stop cannot fill before its parent has filled; place_exit with
-a working stop cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
+(RuntimeError); a bracket stop cannot fill before its parent has filled; place_exit without a
+working stop refuses a side or qty that does not reduce the held position (SPREADs
+counted from their legs); with a working stop it cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
 the stop has a fill), then opens a new stop for min(held, agent-stop coverage) plus the
 exit in one OCA group: a fill on either reduces the other. Trims raise ExitAborted
 unless ``FakeBroker(trims_enabled=True)``. place_stop refuses a qty above
@@ -51,6 +52,7 @@ from pm_agent.broker.base import (
     OrderUpdate,
     StopRole,
     check_account,
+    held_units,
     is_agent_ref,
     stop_order_ref,
     stop_room,
@@ -248,6 +250,10 @@ class FakeBroker:
         stops = [o for o in self._orders.values()
                  if o.kind == "stop" and o.instrument == p.instrument and is_agent_ref(o.order_ref)]
         if not stops:
+            held = held_units(p.instrument, self._held)
+            if held == 0 or p.side != ("SELL" if held > 0 else "BUY") or p.qty > abs(held):
+                raise ExitAborted(f"{p.side} {p.qty} does not reduce the {held:g} held in "
+                                  f"{p.instrument.symbol}; exit not sent")
             self.placed_exits.append(p)
             return [self._new_order(p.order_ref, p.instrument, p.side, p.qty, "exit", p.limit_price)]
         if any(o.filled > 0 for o in stops):
@@ -355,15 +361,18 @@ class FakeBroker:
                 await cb(ev)
         return ev
 
-    async def emit_order_status(self, ib_order_id: int, status: str) -> OrderUpdate:
+    async def emit_order_status(self, ib_order_id: int, status: str, *, reason: str = "",
+                                error_code: int = 0) -> OrderUpdate:
         """Status change for an order; terminal statuses (Cancelled, ApiCancelled,
-        Inactive, Rejected, Filled) remove it."""
+        Inactive, Rejected, Filled) remove it. ``reason`` / ``error_code``: IB's error
+        for the order (a rejection), as ``IBBroker`` reads it from the trade log."""
         o = self._orders[ib_order_id]
         if status in ("Cancelled", "ApiCancelled", "Inactive", "Rejected", "Filled"):
             del self._orders[ib_order_id]
         up = OrderUpdate(order_ref=o.order_ref, ib_order_id=ib_order_id, status=status,
                          filled=o.filled, remaining=o.qty - o.filled,
-                         avg_fill_price=0.0, kind=o.kind)
+                         avg_fill_price=0.0, kind=o.kind, error_code=error_code,
+                         reason=reason)
         for cb in self._status_cbs:
             await cb(up)
         return up

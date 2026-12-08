@@ -65,6 +65,7 @@ from pm_agent.broker.base import (
     StatusCallback,
     StopRole,
     check_account,
+    held_units,
     is_agent_ref,
     parse_order_ref,
     role_order_ref,
@@ -421,12 +422,24 @@ def executions_to_events(fills: Iterable[Fill]) -> list[FillEvent]:
     return sorted(events, key=lambda e: e.ts)
 
 
+def _last_error(trade: Trade) -> tuple[int, str]:
+    """IB's latest error for the order (ib_async logs it on the trade: a rejection is
+    reported as Cancelled with the error code and text in the log), else (0, "")."""
+    for entry in reversed(trade.log or []):
+        code = int(getattr(entry, "errorCode", 0) or 0)
+        if code:
+            return code, str(getattr(entry, "message", "") or "")
+    return 0, ""
+
+
 def trade_to_update(trade: Trade) -> OrderUpdate:
     ref, kind = _kind_and_ref(trade.order.orderRef)
     s = trade.orderStatus
+    code, reason = _last_error(trade)
     return OrderUpdate(order_ref=ref, ib_order_id=int(trade.order.orderId), status=s.status,
                        filled=_num(s.filled) or 0.0, remaining=_num(s.remaining) or 0.0,
-                       avg_fill_price=_num(s.avgFillPrice) or 0.0, kind=kind)
+                       avg_fill_price=_num(s.avgFillPrice) or 0.0, kind=kind,
+                       error_code=code, reason=reason)
 
 
 # --- the adapter ------------------------------------------------------------------------
@@ -703,19 +716,25 @@ class IBBroker:
         first, instrument lock last, so there is no lock cycle."""
         return self._locks.setdefault(key, asyncio.Lock())
 
-    async def _held_qty(self, inst: Instrument) -> float:
-        """Whole held position (agent + owner's manual shares) from the portfolio."""
-        total = 0.0
+    async def _holdings(self) -> dict[Instrument, float]:
+        """Signed quantity per instrument in the portfolio (agent + owner's manual)."""
+        out: dict[Instrument, float] = {}
         for it in self._ib.portfolio(self._account):
             qty = _num(it.position)
             if not qty or it.contract.secType == "CASH":
                 continue
             try:
-                if await self._instrument(it.contract) == inst:
-                    total += qty
+                inst = await self._instrument(it.contract)
             except (ValueError, LookupError):
                 continue
-        return total
+            out[inst] = out.get(inst, 0.0) + qty
+        return out
+
+    async def _held_qty(self, inst: Instrument) -> float:
+        """Whole held position (agent + owner's manual shares) from the portfolio; a
+        SPREAD counts the complete spreads across its option legs."""
+        held = await self._holdings()
+        return held_units(inst, lambda i: held.get(i, 0.0))
 
     async def _agent_stops(self, inst: Instrument) -> list[OpenOrder]:
         return [o for o in await self.open_orders()
@@ -769,6 +788,12 @@ class IBBroker:
             c = await self._contract(p.instrument)
             stops = await self._agent_stops(p.instrument)
             if not stops:
+                # Last guard: never open, flip or oversize a position (the executor sizes
+                # to the agent's holding; this checks the account as a whole).
+                held = await self._held_qty(p.instrument)
+                if held == 0 or p.side != ("SELL" if held > 0 else "BUY") or p.qty > abs(held):
+                    raise ExitAborted(f"{p.side} {p.qty} does not reduce the {held:g} held in "
+                                      f"{p.instrument.symbol}; exit not sent")
                 order = build_exit_order(p, self._ib.client.getReqId)
                 self._ib.placeOrder(c, order)
                 log.info("placed exit %s: %s (no working stop)", p.order_ref, order.orderId)

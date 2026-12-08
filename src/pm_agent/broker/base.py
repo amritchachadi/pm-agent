@@ -41,7 +41,7 @@ from typing import Literal, Protocol, runtime_checkable
 import pandas as pd
 
 from pm_agent.config import Mandate
-from pm_agent.models import Instrument, Position, Proposal, Quote
+from pm_agent.models import Instrument, OptionLeg, Position, Proposal, Quote
 from pm_agent.risk.limits import Liquidity
 
 OrderKind = Literal["entry", "stop", "exit"]
@@ -107,6 +107,22 @@ class OrderUpdate:
     remaining: float
     avg_fill_price: float
     kind: OrderKind
+    # IB's latest error for the order (code and text), if any: ib_async reports a
+    # rejected order as Cancelled (or Inactive) with the reason in its trade log.
+    error_code: int = 0
+    reason: str = ""
+
+
+# IB error codes that mean "cancelled as asked", not a rejection.
+CANCEL_CONFIRM_CODES = frozenset({202, 10148})
+
+
+def is_rejection(u: OrderUpdate) -> bool:
+    """True if a terminal status is IB refusing or killing the order, not a cancel the
+    owner or the agent asked for."""
+    if u.status in ("Inactive", "Rejected"):
+        return True
+    return u.error_code != 0 and u.error_code not in CANCEL_CONFIRM_CODES
 
 
 def role_order_ref(order_ref: str, kind: OrderKind) -> str:
@@ -140,6 +156,26 @@ def parse_order_ref(raw: str | None) -> tuple[str, OrderKind] | None:
 
 def is_agent_ref(order_ref: str | None) -> bool:
     return bool(order_ref) and order_ref.startswith(AGENT_PREFIX)  # type: ignore[union-attr]
+
+
+def spread_leg_instrument(spread: Instrument, leg: OptionLeg) -> Instrument:
+    """How the broker reports one leg of ``spread``: a single-leg OPT (FOP off SMART)."""
+    kind = "OPT" if spread.exchange == "SMART" else "FOP"
+    return spread.model_copy(update={"kind": kind,
+                                     "legs": (leg.model_copy(update={"ratio": 1}),)})
+
+
+def held_units(inst: Instrument, held_of: Callable[[Instrument], float]) -> float:
+    """Signed units of ``inst`` held, given ``held_of`` (signed quantity per reported
+    instrument). A SPREAD, which IB reports as its legs, counts the complete spreads
+    across them; mismatched legs count 0."""
+    if inst.kind != "SPREAD":
+        return held_of(inst)
+    units = [held_of(spread_leg_instrument(inst, leg)) / leg.ratio for leg in inst.legs]
+    if not units or not (all(u > 0 for u in units) or all(u < 0 for u in units)):
+        return 0
+    n = int(min(abs(u) for u in units))
+    return n if units[0] > 0 else -n
 
 
 def stop_room(agent_qty: float, orders: Iterable["OpenOrder"], instrument: Instrument,
@@ -225,7 +261,8 @@ class Broker(Protocol):
         """DAY limit exit (exit/trim/expiry_close). With a working agent stop: confirmed
         cancel, then stop + exit in one OCA group; returns [exit_id, new_stop_id].
         Without one: returns [exit_id]. Raises ExitAborted (nothing sent) if the stop's
-        cancel is not confirmed or the stop has a fill. See module docstring."""
+        cancel is not confirmed or the stop has a fill, or (without a stop) if the side
+        or qty does not reduce the held position. See module docstring."""
         ...
 
     async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,

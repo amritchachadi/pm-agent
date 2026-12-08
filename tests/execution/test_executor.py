@@ -1,4 +1,5 @@
-from datetime import UTC, date, datetime
+import asyncio
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -92,6 +93,9 @@ class Env:
 
     def state(self, p: Proposal) -> str:
         return self.store.get_proposal(p.id).state
+
+    def state_of(self, proposal_id: str) -> str:
+        return self.store.get_proposal(proposal_id).state
 
     def events(self, kind: str) -> list[dict]:
         return self.store.list_events(kind)
@@ -1168,3 +1172,176 @@ async def test_addon_refused_while_portfolio_lags_a_full_fill(env):
     await env.ex.execute(q.id)
     assert env.state(q) == "failed" and env.last_note(q) == "add-on not supported in v1"
     assert [x.id for x in env.broker.placed_entries] == [p.id]
+
+
+# --- final review fixes: IB rejections (I1) and one exit at a time (I3) ---------------------
+
+async def _working_entry(env, qty: int = 10) -> tuple[Proposal, int, int]:
+    """A working bracket entry with status callbacks wired: (proposal, entry id, stop id)."""
+    env.broker.on_order_status(env.ex.on_order_status)
+    p = env.add(qty=qty)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    return p, entry.ib_order_id, stop.ib_order_id
+
+
+async def test_ib_rejected_entry_fails_and_notifies(env):
+    p, entry_id, stop_id = await _working_entry(env)
+    env.notes.texts.clear()
+    await env.broker.emit_order_status(entry_id, "Inactive",
+                                       reason="Error 201: Order rejected - margin")
+    assert env.state(p) == "failed"
+    assert "Inactive" in env.last_note(p) and "margin" in env.last_note(p)
+    text = env.notes.joined()
+    assert "REJECTED" in text and "AAPL" in text and "margin" in text
+    # The orphan bracket child of an unfilled entry is cancelled, without an alarm.
+    assert stop_id in env.broker.cancelled
+    assert await env.orders(p.order_ref) == []
+    assert "UNPROTECTED" not in text and env.broker.placed_stops == []
+
+
+async def test_rejection_reported_as_cancelled_with_error_code_is_a_failure(env):
+    """ib_async turns an order error into status Cancelled with the error in the log."""
+    p, entry_id, _ = await _working_entry(env)
+    await env.broker.emit_order_status(entry_id, "Cancelled", reason="Error 201: rejected",
+                                       error_code=201)
+    assert env.state(p) == "failed"
+
+
+async def test_owner_cancel_of_entry_marks_cancelled(env):
+    p, entry_id, _ = await _working_entry(env)
+    env.notes.texts.clear()
+    await env.broker.emit_order_status(entry_id, "Cancelled")
+    assert env.state(p) == "cancelled"
+    assert "CANCELLED" in env.notes.joined() and "AAPL" in env.notes.joined()
+
+
+async def test_entry_cancelled_after_partial_fill_keeps_fills_and_sizes_stop(env):
+    p, entry_id, stop_id = await _working_entry(env)
+    await env.broker.emit_fill(entry_id, qty=6, price=100.0)
+    env.notes.texts.clear()
+    await env.broker.emit_order_status(entry_id, "Cancelled")
+    assert env.state(p) == "cancelled" and "6/10" in env.last_note(p)
+    assert env.ex.agent_held(STK) == 6
+    assert env.broker.order(stop_id).qty == 6  # the stop invariant: S == R
+    assert "6/10" in env.notes.joined()
+
+
+async def test_own_eod_cancel_status_is_not_reported_twice(env):
+    p, entry_id, _ = await _working_entry(env)
+    await env.ex.eod_cancel()
+    assert env.state(p) == "cancelled" and env.last_note(p) == "eod unfilled"
+    n = len(env.notes.texts)
+    await env.ex.on_order_status(OrderUpdate(order_ref=p.order_ref, ib_order_id=entry_id,
+                                             status="Cancelled", filled=0, remaining=10,
+                                             avg_fill_price=0, kind="entry"))
+    assert env.state(p) == "cancelled" and env.last_note(p) == "eod unfilled"
+    assert len(env.notes.texts) == n
+
+
+async def test_ib_rejected_exit_fails_and_says_position_still_open(env):
+    entry, _ = await env.filled_stock_entry()
+    env.broker.on_order_status(env.ex.on_order_status)
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x.id)
+    (exit_o,) = await env.orders(x.order_ref, "exit")
+    env.notes.texts.clear()
+    await env.broker.emit_order_status(exit_o.ib_order_id, "Inactive",
+                                       reason="Error 110: price does not conform")
+    assert env.state(x) == "failed"
+    text = env.notes.joined()
+    assert "REJECTED" in text and "still held" in text and "price does not conform" in text
+    # The OCA replacement stop is untouched and still covers the holding.
+    assert _stop_cover(await env.broker.open_orders()) == 10
+    assert env.broker.placed_stops == []
+
+
+async def test_eod_fails_working_entry_with_no_live_order(env):
+    p, entry_id, stop_id = await _working_entry(env)
+    # IB dropped the entry without a status reaching us (e.g. during an outage).
+    env.broker._orders.pop(entry_id)
+    env.notes.texts.clear()
+    await env.ex.eod_cancel()
+    assert env.state(p) == "failed" and "no live order" in env.last_note(p)
+    assert "AAPL" in env.notes.joined() and "no live order" in env.notes.joined()
+
+
+async def test_eod_partial_working_entry_with_no_live_order_is_cancelled(env):
+    p, entry_id, stop_id = await _working_entry(env)
+    await env.broker.emit_fill(entry_id, qty=4, price=100.0)
+    env.broker._orders.pop(entry_id)
+    await env.ex.eod_cancel()
+    assert env.state(p) == "cancelled" and "4/10" in env.last_note(p)
+    assert env.broker.order(stop_id).qty == 4
+
+
+async def test_second_exit_refused_while_an_exit_order_is_live(env):
+    entry, _ = await env.filled_stock_entry()
+    x1 = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x1.id)
+    x2 = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x2.id)
+    assert env.state(x2) == "failed" and "exit already in flight" in env.last_note(x2)
+    assert "exit already in flight" in env.notes.joined()
+    assert [q.id for q in env.broker.placed_exits] == [x1.id]
+    assert env.state(x1) == "working"
+
+
+@pytest.mark.parametrize("other_state", ["approved", "executing", "working"])
+async def test_exit_refused_while_another_exit_proposal_is_in_flight(env, other_state):
+    entry, _ = await env.filled_stock_entry()
+    env.add(state=other_state, kind="trim", side="SELL", qty=5, stop_price=None,
+            created_at=NOW - timedelta(minutes=1))  # older: it goes first
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x.id)
+    assert env.state(x) == "failed" and "exit already in flight" in env.last_note(x)
+    assert env.broker.placed_exits == []
+
+
+async def test_two_exits_sent_at_once_exactly_one_goes(env):
+    entry, _ = await env.filled_stock_entry()
+    x1 = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    x2 = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await asyncio.gather(env.ex.execute(x1.id), env.ex.execute(x2.id))
+    assert len(env.broker.placed_exits) == 1
+    assert sorted([env.state(x1), env.state(x2)]) == ["failed", "working"]
+
+
+async def test_force_close_refused_beside_a_live_review_exit_but_own_retry_adopts(env):
+    entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 2)
+    review_exit = env.add(kind="exit", instrument=OPT, side="SELL", qty=2, stop_price=None,
+                          limit_price=2.0)
+    await env.ex.execute(review_exit.id)
+    await env.ex.expiry_sweep(date(2026, 12, 14))  # T-1: force, but an exit is live
+    assert env.state_of(expiry_close_id(OPT)) == "failed"
+    assert [q.id for q in env.broker.placed_exits] == [review_exit.id]
+    # Its own earlier attempt still live (same id) is adopted, never refused or re-sent.
+    await env.broker.emit_order_status(
+        (await env.orders(review_exit.order_ref, "exit"))[0].ib_order_id, "Cancelled")
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    assert len(env.broker.placed_exits) == 2
+    close = env.broker.placed_exits[-1]
+    env.store.transition(close.id, {"working"}, "failed", note="test: lost track")
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    assert len(env.broker.placed_exits) == 2
+    assert env.state_of(close.id) == "working"
+    assert env.events("order_adopted")[-1]["id"] == close.id
+
+
+async def test_fake_exit_without_stop_refuses_more_than_held():
+    fb = FakeBroker()
+    fb.add_position(Position(instrument=OPT, qty=2, avg_cost=2.0, market_value_usd=400.0,
+                             risk_usd=400.0))
+    over = Proposal(created_at=NOW, kind="exit", instrument=OPT, side="SELL", qty=3,
+                    limit_price=2.0, stop_price=None, max_loss_usd=0.0, exposure_usd=0.0,
+                    memo=None, verdict=None, regime="risk_on")
+    with pytest.raises(ExitAborted):
+        await fb.place_exit(over)
+    with pytest.raises(ExitAborted):
+        await fb.place_exit(over.model_copy(update={"side": "BUY", "qty": 1}))
+    assert fb.placed_exits == []
+    (oid,) = await fb.place_exit(over.model_copy(update={"qty": 2}))
+    assert fb.order(oid).qty == 2

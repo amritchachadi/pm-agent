@@ -619,8 +619,16 @@ async def test_place_exit_aborts_on_oversell_without_cancelling():
     assert ib.placed == [] and ib.cancelled == []
 
 
+def held_option(ib, strike=100, qty=1.0):
+    c = Option("AAPL", "20270115", strike, "C", "SMART", multiplier="100", currency="USD")
+    ib.items.append(PortfolioItem(contract=c, position=qty, marketPrice=2.0,
+                                  marketValue=qty * 200.0, averageCost=200.0,
+                                  account="DU123"))
+
+
 async def test_place_exit_without_stop_sends_only_exit():
     ib = OrderStub()
+    held_option(ib)  # final review I3: the no-stop branch now checks the held position
     (exit_id,) = await IBBroker(Mandate(), ib=ib).place_exit(
         prop(**{**EXIT, "instrument": OPT, "qty": 1}))
     ((_, o),) = ib.placed
@@ -826,3 +834,58 @@ async def test_place_stop_room_uses_callers_agent_qty():
     assert o.orderId == oid and o.orderRef == "pm-abc:stop2"
     with pytest.raises(RuntimeError):  # the same role twice
         await broker.place_stop("pm-abc", STK, 1, 95.0, agent_qty=11, role="stop2")
+
+
+# --- final review fixes ------------------------------------------------------------------
+
+@pytest.mark.parametrize("over", [{"qty": 2}, {"side": "BUY"}])
+async def test_place_exit_without_stop_never_oversells_or_flips(over):
+    ib = OrderStub()
+    held_option(ib, qty=1)
+    with pytest.raises(ExitAborted, match="does not reduce"):
+        await IBBroker(Mandate(), ib=ib).place_exit(
+            prop(**{**EXIT, "instrument": OPT, "qty": 1, **over}))
+    assert ib.placed == []
+
+
+async def test_place_exit_without_stop_refuses_when_nothing_held():
+    ib = OrderStub()
+    with pytest.raises(ExitAborted):
+        await IBBroker(Mandate(), ib=ib).place_exit(prop(**{**EXIT, "instrument": OPT,
+                                                            "qty": 1}))
+    assert ib.placed == []
+
+
+async def test_place_exit_without_stop_counts_spread_from_its_legs():
+    ib = OrderStub()
+    held_option(ib, strike=100, qty=2)
+    held_option(ib, strike=110, qty=-2)
+    broker = IBBroker(Mandate(), ib=ib)
+    with pytest.raises(ExitAborted):
+        await broker.place_exit(prop(**{**EXIT, "id": "s1", "instrument": SPREAD, "qty": 3}))
+    (exit_id,) = await broker.place_exit(prop(**{**EXIT, "id": "s2", "instrument": SPREAD,
+                                                  "qty": 2}))
+    assert [o.orderId for _, o in ib.placed] == [exit_id]
+
+
+def test_trade_to_update_carries_ib_rejection_reason():
+    from ib_async import TradeLogEntry
+
+    from pm_agent.broker.base import is_rejection
+    from pm_agent.broker.ib import trade_to_update
+
+    order = Order(orderId=5, orderRef="pm-abc", action="BUY", totalQuantity=10)
+    t = Trade(contract=Stock("AAPL", "SMART", "USD"), order=order,
+              orderStatus=OrderStatus(orderId=5, status="Cancelled"))
+    t.log.append(TradeLogEntry(NOW, "Cancelled", "Error 201, reqId 5: Order rejected",
+                               201))
+    u = trade_to_update(t)
+    assert (u.kind, u.error_code) == ("entry", 201) and "rejected" in u.reason
+    assert is_rejection(u)
+    plain = Trade(contract=t.contract, order=order,
+                  orderStatus=OrderStatus(orderId=5, status="Cancelled"))
+    up = trade_to_update(plain)
+    assert (up.error_code, up.reason) == (0, "") and not is_rejection(up)
+    assert is_rejection(trade_to_update(Trade(
+        contract=t.contract, order=order, orderStatus=OrderStatus(orderId=5,
+                                                                  status="Inactive"))))
