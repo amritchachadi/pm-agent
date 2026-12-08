@@ -78,8 +78,8 @@ BACKOFF_CAP_S = 60.0
 OUTAGE_ALERT = timedelta(minutes=5)
 LATE_PROPOSALS = timedelta(minutes=30)  # proposals missed by more than this are skipped
 DRAIN_TIMEOUT_S = 30.0
-APPROVED_WAIT_S = 60.0
-HALT_SEND_WAIT_S = 15.0  # /halt waits this long for an entry being sent to be placed  # an approval waits this long for IB to be connected and reconciled
+APPROVED_WAIT_S = 60.0  # an approval waits this long for IB to be connected and reconciled
+HALT_SEND_WAIT_S = 15.0  # /halt waits this long for an entry being sent to be placed
 _OPEN_STATES = {"pending", "approved", "executing", "working"}
 
 Commands = dict[str, Callable[[], Awaitable[str]]]
@@ -293,8 +293,14 @@ class App:
             return True
         try:
             await self.check_drawdown()
-        except Exception:
+        except Exception as e:  # a hard limit that cannot be checked fails closed
             log.exception("pre-send drawdown check failed for %s", proposal_id)
+            if self.store.transition(proposal_id, {"approved"}, "failed",
+                                     note="drawdown check error"):
+                await self._notify(f"Proposal {proposal_id[:8]} ({p.instrument.symbol}) not "
+                                   f"sent: the drawdown check failed ({type(e).__name__}: "
+                                   f"{e}).")
+            return False
         halt = self.store.get_flag(HALT)
         if halt is None:
             return True
@@ -530,14 +536,18 @@ class App:
         deadline = loop.time() + HALT_SEND_WAIT_S
         while self._sending and loop.time() < deadline:
             await asyncio.sleep(0.05)
+        sending = sorted(self._sending)
+        still = (f" Still being sent after {HALT_SEND_WAIT_S:g}s: "
+                 f"{', '.join(i[:8] for i in sending)}; check them and /halt again."
+                 if sending else "")
         try:
             n = await self.executor.cancel_working_entries("HALT")
         except Exception as e:
             log.exception("/halt cancel failed")
             return (f"HALTED: no new entries. Cancelling working entries FAILED "
-                    f"({type(e).__name__}: {e}); /halt again once IB is back.")
+                    f"({type(e).__name__}: {e}); /halt again once IB is back.{still}")
         return (f"HALTED: no new entries; {n} working entr{'y' if n == 1 else 'ies'} "
-                "cancelled. Protective stops and exits stay. /resume to lift.")
+                f"cancelled. Protective stops and exits stay. /resume to lift.{still}")
 
     async def cmd_resume(self) -> str:
         prev = self.store.get_flag(HALT)

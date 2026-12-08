@@ -832,3 +832,42 @@ async def test_halt_and_eod_cancel_do_not_overlap(env):
                                   env.ex.cancel_working_entries("EOD"))
     assert sorted([n1, n2]) == [0, 1]  # the second saw it already cancelled
     assert env.state(p) == "cancelled"
+
+
+# --- Task 12 fix round 2: add-on entries working next to a settled holding ----------------
+
+async def _settled_plus_addon(env, settled_stop: int = 8):
+    p = env.add(state="filled", qty=8)
+    _held_stock(env, p, filled=8, stop_qty=settled_stop)
+    q = env.add(qty=4)  # an add-on, approved and sent: bracket stop of 4
+    await env.ex.execute(q.id)
+    (q_entry,) = await env.orders(q.order_ref, "entry")
+    (q_stop,) = await env.orders(q.order_ref, "stop")
+    return p, q, q_entry, q_stop
+
+
+async def test_verify_stops_keeps_settled_stop_beside_unfilled_addon(env):
+    _, _, _, q_stop = await _settled_plus_addon(env)
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
+    assert env.broker.order(700).qty == 8 and env.broker.order(q_stop.ib_order_id).qty == 4
+    assert "OVER-PROTECTED" not in env.notes.joined()
+
+
+async def test_verify_stops_keeps_stops_beside_partly_filled_addon(env):
+    _, _, q_entry, q_stop = await _settled_plus_addon(env)
+    await env.broker.emit_fill(q_entry.ib_order_id, qty=2, price=100.0)  # held 10
+    env.notes.texts.clear()
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
+    assert env.broker.order(700).qty == 8 and env.broker.order(q_stop.ib_order_id).qty == 4
+    assert "no agent holding" not in env.notes.joined()
+    assert "OVER-PROTECTED" not in env.notes.joined()
+
+
+async def test_verify_stops_tops_up_short_settled_stop_beside_addon(env):
+    """The add-on's unfilled bracket must not hide 4 unprotected settled shares."""
+    await _settled_plus_addon(env, settled_stop=4)
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [(700, 8)]
+    assert "UNPROTECTED AAPL" in env.notes.joined()

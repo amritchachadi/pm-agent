@@ -186,6 +186,18 @@ class Executor:
                    and float(e.get("cum_qty", -1)) == float(ev.cum_qty)
                    for e in self._store.list_events("fill"))
 
+    def _effective_cover(self, stops: list[OpenOrder], live_entries: set[str]) -> float:
+        """What ``stops`` protect of the current holding. A bracket stop whose entry is
+        still working is sized for that entry's eventual fill (IB will not fill it before
+        its parent), so it counts only up to the entry's filled part."""
+        total = 0.0
+        for o in stops:
+            rem = o.qty - o.filled
+            if o.order_ref in live_entries:
+                rem = min(rem, self._filled(_proposal_id(o.order_ref), "entry"))
+            total += rem
+        return total
+
     def agent_held(self, inst: Instrument) -> int:
         """Signed units the agent holds in ``inst``, from the store's fill events."""
         props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
@@ -294,9 +306,10 @@ class Executor:
                 held = _cap(self.agent_held(inst),
                             _broker_held(inst, await self._broker.positions()))
                 side = "SELL" if held > 0 else "BUY"
-                covered = sum(o.qty - o.filled for o in orders
-                              if o.kind == "stop" and o.instrument == inst and o.side == side
-                              and is_agent_ref(o.order_ref))
+                live = {o.order_ref for o in orders if o.kind == "entry"}
+                covered = self._effective_cover(
+                    [o for o in orders if o.kind == "stop" and o.instrument == inst
+                     and o.side == side and is_agent_ref(o.order_ref)], live)
                 own_cover = sum(o.qty - o.filled for o in own)
                 qty = int(min(qty_hint - own_cover, abs(held) - covered))
                 if own and qty > 0:
@@ -414,13 +427,21 @@ class Executor:
                 by_inst.setdefault(p.instrument, []).append(p)
         live_entries = {o.order_ref for o in orders if o.kind == "entry"}
         for inst, entries in by_inst.items():
-            held = abs(self.agent_qty(inst, positions))
-            side = "BUY" if entries[-1].side == "SELL" else "SELL"  # stops close the entry
+            signed = self.agent_qty(inst, positions)
+            held = abs(signed)
+            if signed:  # stops sell a long, buy back a short
+                side = "SELL" if signed > 0 else "BUY"
+            else:
+                side = "BUY" if entries[-1].side == "SELL" else "SELL"
             stops = [o for o in orders if o.kind == "stop" and o.instrument == inst
                      and o.side == side and is_agent_ref(o.order_ref)]
-            covered = sum(o.qty - o.filled for o in stops)
+            covered = self._effective_cover(stops, live_entries)
             if held and covered < held:
-                cands = [p for p in entries if self._filled(p.id, "entry") > 0]
+                filled = [p for p in entries if self._filled(p.id, "entry") > 0]
+                # Top up a settled entry's stop first: a working bracket child is tied
+                # to its parent's size.
+                cands = ([p for p in filled if p.order_ref not in live_entries]
+                         or filled)
                 if not cands:
                     await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {held} "
                                        f"but its stops cover {covered:g}; check manually")
@@ -430,10 +451,10 @@ class Executor:
                 await self._rearm(p.order_ref, inst, own + held - covered, p.stop_price,
                                   why="no live stop at reconcile", top_up=True)
                 continue
-            await self._trim_over_cover(inst, held, stops, live_entries)
+            await self._trim_over_cover(inst, held, stops, live_entries, entries)
 
     async def _trim_over_cover(self, inst: Instrument, held: int, stops: list[OpenOrder],
-                               live_entries: set[str]) -> None:
+                               live_entries: set[str], entries: list[Proposal]) -> None:
         """Agent stops covering more than the agent holds (e.g. a partly filled entry whose
         DAY order expired while the agent was down, its bracket stop still at the full
         size) could oversell into manual shares or go short: shrink them to the held
@@ -441,8 +462,11 @@ class Executor:
         bracket covers the rest of the entry as it fills). Never cancels here: with
         nothing confirmed held, the owner is asked to check."""
         settled = [o for o in stops if o.order_ref not in live_entries]
-        working_cover = sum(o.qty - o.filled for o in stops if o.order_ref in live_entries)
-        target = max(0.0, held - working_cover)
+        # Only what working entries have filled is theirs to protect; the rest of the
+        # holding is the settled stops' job.
+        working_filled = sum(self._filled(p.id, "entry") for p in entries
+                             if p.order_ref in live_entries)
+        target = max(0.0, held - working_filled)
         excess = sum(o.qty - o.filled for o in settled) - target
         if excess <= 0:
             return

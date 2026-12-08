@@ -692,3 +692,35 @@ async def test_reconcile_shrinks_bracket_stop_of_expired_partial_entry(tmp_path)
     assert fb.stop_qty_changes == [(stop_id, 6)]
     assert fb.order(stop_id).qty == 6
     assert "OVER-PROTECTED AAPL" in app.fake_notes.joined()
+
+
+# --- Task 12 fix round 2 ------------------------------------------------------------------
+
+async def test_drawdown_check_error_fails_entry_closed(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    app = make_app(tmp_path, clock)
+    await app.start()
+
+    async def broken():
+        raise RuntimeError("no NAV")
+
+    app.check_drawdown = broken  # type: ignore[method-assign]
+    p = entry(state="approved")
+    app.store.save_proposal(p)
+    await app._on_approved(p.id)
+    assert app.fake_broker.placed_entries == [] and state(app, p) == "failed"
+    tr = [e for e in app.store.list_events("transition") if e["id"] == p.id]
+    assert tr[-1]["note"] == "drawdown check error"
+    assert "drawdown check failed" in app.fake_notes.joined()
+
+
+async def test_halt_reply_lists_entries_still_being_sent(tmp_path, monkeypatch):
+    import pm_agent.app as app_mod
+
+    monkeypatch.setattr(app_mod, "HALT_SEND_WAIT_S", 0.1)
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    app._sending.add("abcdef1234567890")  # an execution stuck in place_entry
+    reply = await app.fake_notes.commands["halt"]()
+    assert "Still being sent" in reply and "abcdef12" in reply
