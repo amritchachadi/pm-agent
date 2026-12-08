@@ -329,3 +329,164 @@ async def test_nested_context_serialised():
     assert data["context"]["regime"]["regime"] == "neutral"
     assert data["context"]["earnings"] == {"AAPL": "2026-12-18"}
     assert data["context"]["hits"][0]["symbol"] == "A"
+
+
+# ---------- review fixes ----------
+
+ALL_PROMPTS = ("REGIME_SYSTEM", "THESIS_SYSTEM", "RISK_OFFICER_SYSTEM", "REVIEW_SYSTEM",
+               "JOURNAL_SYSTEM")
+
+
+@pytest.mark.parametrize("name", ALL_PROMPTS)
+def test_every_prompt_treats_user_json_as_data(name):
+    assert prompts.UNTRUSTED_DATA in getattr(prompts, name)
+
+
+def test_risk_officer_prompt_injection_and_unverified():
+    s = prompts.RISK_OFFICER_SYSTEM
+    assert "counts toward reject" in s
+    assert "unverified" in s and "open interest" in s
+
+
+def test_thesis_prompt_defines_option_price_fields():
+    s = prompts.THESIS_SYSTEM
+    assert "net debit (spread) PER SHARE" in s
+    assert "UNDERLYING price at which the thesis is invalidated" in s
+    assert "UNDERLYING target price" in s
+    assert "micro_future (both long only)" in s
+
+
+def test_regime_prompt_no_slope_claim():
+    assert "rising" not in prompts.REGIME_SYSTEM
+
+
+def opt_memo(**kw):
+    d = dict(expression="call_debit_spread", entry=2.10, stop=185.0,
+             max_loss_per_unit=2.0, target=215.0)
+    d.update(kw)
+    return memo(**d)
+
+
+@pytest.mark.parametrize("kw", [
+    {},                                              # within 25%
+    {"expression": "long_call", "entry": 2.5},       # exactly 25% above
+    {"expression": "long_put", "entry": 1.5},        # exactly 25% below
+])
+async def test_thesis_option_prices_ok(kw):
+    m = opt_memo(**kw)
+    assert await pm.thesis(FakeLLM(m), "idea", {}) == m
+
+
+@pytest.mark.parametrize("kw", [
+    {"entry": 200.0},                                # underlying price in entry
+    {"entry": 2.6},                                  # >25% off
+    {"entry": 1.4},
+    {"max_loss_per_unit": None},
+    {"entry": 0.0, "max_loss_per_unit": 0.0},
+    {"entry": -1.0, "max_loss_per_unit": -1.0},
+    {"expression": "put_debit_spread", "entry": 180.0},
+])
+async def test_thesis_option_prices_inconsistent_dropped(kw):
+    assert await pm.thesis(FakeLLM(opt_memo(**kw)), "idea", {}) is None
+
+
+async def test_thesis_stock_not_price_checked():
+    m = memo(entry=200.0, max_loss_per_unit=None)
+    assert await pm.thesis(FakeLLM(m), "idea", {}) == m
+
+
+async def test_risk_officer_context_in_user_json():
+    f = FakeLLM(None)
+    rv = RegimeView(regime="neutral", summary="s", key_risks=[])
+    ctx = {"earnings": {"AAPL": date(2026, 12, 18)}, "bid": 1.9, "ask": 2.1,
+           "spread_pct": 10.0, "atr20": 4.0, "open_interest": 800}
+    await pm.risk_officer(f, memo(), portfolio(), rv, ctx)
+    data = json.loads(f.calls[0]["user"])
+    assert data["context"] == {"earnings": {"AAPL": "2026-12-18"}, "bid": 1.9,
+                               "ask": 2.1, "spread_pct": 10.0, "atr20": 4.0,
+                               "open_interest": 800}
+    await pm.risk_officer(f, memo(), portfolio(), rv)
+    assert json.loads(f.calls[1]["user"])["context"] == {}
+
+
+@pytest.mark.parametrize("kw", [
+    {"action": "adjust_stop", "new_stop": None},
+    {"action": "hold", "new_stop": 195.0},
+    {"action": "exit", "new_stop": 1.0},
+])
+def test_review_action_new_stop_iff_adjust(kw):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        ReviewAction(reason="r", **kw)
+
+
+def test_review_action_valid():
+    assert ReviewAction(action="trim", new_stop=None, reason="r").new_stop is None
+    assert ReviewAction(action="adjust_stop", new_stop=1.0, reason="r").new_stop == 1.0
+
+
+async def test_review_action_invalid_output_returns_none(store):
+    from pydantic import ValidationError
+    try:
+        ReviewAction.model_validate({"action": "adjust_stop", "new_stop": None,
+                                     "reason": "r"})
+    except ValidationError as e:
+        err = e
+    c = FakeClient(err)
+    assert await llm_with(store, c).parse(system="S", user="{}", schema=ReviewAction,
+                                          effort="low") is None
+
+
+async def test_set_serialised_sorted():
+    f = FakeLLM(None)
+    await pm.thesis(f, "idea", {"tags": {"b", "c", "a"}})
+    await pm.thesis(f, "idea", {"tags": {"c", "a", "b"}})
+    assert json.loads(f.calls[0]["user"])["context"]["tags"] == ["a", "b", "c"]
+    assert f.calls[0]["user"] == f.calls[1]["user"]
+
+
+async def test_generic_exception_returns_none(store):
+    c = FakeClient(RuntimeError("boom"))
+    assert await llm_with(store, c).parse(system="S", user="{}", schema=ThesisMemo,
+                                          effort="low") is None
+
+
+async def test_store_failures_never_raise(store):
+    class BadStore:
+        def llm_tokens_today(self, d):
+            raise RuntimeError("db locked")
+
+    c = FakeClient(_resp(parsed=memo()))
+    llm = ClaudeLLM(BadStore(), settings(), client=c, today=lambda: TODAY)
+    assert await llm.parse(system="S", user="{}", schema=ThesisMemo, effort="low") is None
+    assert c.messages_.calls == []
+
+    class WriteFails:
+        def llm_tokens_today(self, d):
+            return 0
+
+        def add_llm_tokens(self, d, n):
+            raise RuntimeError("disk full")
+
+    c = FakeClient(_resp(parsed=memo()))
+    llm = ClaudeLLM(WriteFails(), settings(), client=c, today=lambda: TODAY)
+    assert await llm.parse(system="S", user="{}", schema=ThesisMemo,
+                           effort="low") == memo()
+
+
+async def test_today_failure_never_raises(store):
+    def boom():
+        raise RuntimeError("tz")
+
+    c = FakeClient(_resp(parsed=memo()))
+    llm = ClaudeLLM(store, settings(), client=c, today=boom)
+    assert await llm.parse(system="S", user="{}", schema=ThesisMemo, effort="low") is None
+
+
+async def test_futures_kw_overrides_context():
+    f = FakeLLM(None, None)
+    await pm.thesis(f, "idea", {"futures_enabled": True}, futures_enabled=False)
+    await pm.thesis(f, "idea", {"futures_enabled": False}, futures_enabled=True)
+    a, b = (json.loads(c["user"]) for c in f.calls)
+    assert a["futures_enabled"] is False and "futures_enabled" not in a["context"]
+    assert b["futures_enabled"] is True

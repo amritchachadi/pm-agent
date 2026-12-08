@@ -2,10 +2,11 @@
 give identical requests) under a constant system prompt, and returns None on any failure."""
 
 import json
+import logging
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from pm_agent.brain import prompts
 from pm_agent.brain.client import LLM
@@ -20,10 +21,25 @@ from pm_agent.models import (
 from pm_agent.screens.momentum import ScreenHit
 
 
+log = logging.getLogger(__name__)
+
+OPTION_EXPRESSIONS = frozenset(
+    {"long_call", "long_put", "call_debit_spread", "put_debit_spread"}
+)
+# entry (limit premium / net debit per share) vs max_loss_per_unit, relative tolerance.
+OPTION_ENTRY_TOLERANCE = 0.25
+
+
 class ReviewAction(BaseModel):
     action: Literal["hold", "trim", "exit", "adjust_stop"]
     new_stop: float | None
     reason: str
+
+    @model_validator(mode="after")
+    def _new_stop_iff_adjust(self) -> "ReviewAction":
+        if (self.action == "adjust_stop") != (self.new_stop is not None):
+            raise ValueError("new_stop is required iff action == 'adjust_stop'")
+        return self
 
 
 class JournalNote(BaseModel):
@@ -37,7 +53,9 @@ def _jsonable(x: Any) -> Any:
         return _jsonable(x._asdict())
     if isinstance(x, dict):
         return {str(k): _jsonable(v) for k, v in x.items()}
-    if isinstance(x, (list, tuple, set)):
+    if isinstance(x, (set, frozenset)):
+        return sorted((_jsonable(v) for v in x), key=lambda v: json.dumps(v, default=str))
+    if isinstance(x, (list, tuple)):
         return [_jsonable(v) for v in x]
     if isinstance(x, (date, datetime)):
         return x.isoformat()
@@ -68,20 +86,46 @@ async def thesis(
     ctx = dict(context)
     in_ctx = bool(ctx.pop("futures_enabled", False))
     fe = in_ctx if futures_enabled is None else futures_enabled
-    return await llm.parse(
+    memo = await llm.parse(
         system=prompts.THESIS_SYSTEM,
         user=_user({"idea": hit_or_idea, "context": ctx, "futures_enabled": fe}),
         schema=ThesisMemo,
         effort="high",
     )
+    if memo is not None and not _option_prices_consistent(memo):
+        log.warning(
+            "thesis: %s %s dropped: entry %s inconsistent with max_loss_per_unit %s "
+            "(option entry must be the premium / net debit per share)",
+            memo.symbol, memo.expression, memo.entry, memo.max_loss_per_unit,
+        )
+        return None
+    return memo
+
+
+def _option_prices_consistent(memo: ThesisMemo) -> bool:
+    """For option expressions, entry is the per-share premium / net debit and should be
+    close to max_loss_per_unit; a much larger entry is usually the underlying price."""
+    if memo.expression not in OPTION_EXPRESSIONS:
+        return True
+    e, m = memo.entry, memo.max_loss_per_unit
+    if m is None or e <= 0 or m <= 0:
+        return False
+    return abs(e - m) <= OPTION_ENTRY_TOLERANCE * m
 
 
 async def risk_officer(
-    llm: LLM, memo: ThesisMemo, pf: Portfolio, regime: RegimeView
+    llm: LLM,
+    memo: ThesisMemo,
+    pf: Portfolio,
+    regime: RegimeView,
+    context: dict | None = None,
 ) -> RiskVerdict | None:
+    """``context`` may carry earnings dates, bid/ask, spread %, ATR, option open
+    interest; the risk officer checks event risk and liquidity against it."""
     return await llm.parse(
         system=prompts.RISK_OFFICER_SYSTEM,
-        user=_user({"memo": memo, "book": pf, "regime": regime}),
+        user=_user({"memo": memo, "book": pf, "regime": regime,
+                    "context": context or {}}),
         schema=RiskVerdict,
         effort="high",
     )

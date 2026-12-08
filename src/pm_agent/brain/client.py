@@ -65,8 +65,12 @@ class ClaudeLLM:
     async def parse(
         self, *, system: str, user: str, schema: type[T], effort: Literal["low", "high"]
     ) -> T | None:
-        day = self._today()
-        used = self._store.llm_tokens_today(day)
+        try:
+            day = self._today()
+            used = self._store.llm_tokens_today(day)
+        except Exception:  # noqa: BLE001 - parse must never raise
+            log.exception("llm: cannot read token budget; skipping %s", schema.__name__)
+            return None
         if used >= self._budget:
             log.warning("llm: daily token budget spent (%d >= %d); skipping %s",
                         used, self._budget, schema.__name__)
@@ -108,7 +112,10 @@ class ClaudeLLM:
         rid = getattr(resp, "_request_id", None)
         n = _tokens(getattr(resp, "usage", None))
         if n:
-            self._store.add_llm_tokens(day, n)
+            try:
+                self._store.add_llm_tokens(day, n)
+            except Exception:  # noqa: BLE001 - parse must never raise
+                log.exception("llm: failed to record %d tokens", n)
 
         stop = getattr(resp, "stop_reason", None)
         if stop == "refusal":
