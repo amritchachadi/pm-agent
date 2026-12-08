@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from pm_agent.approval.lifecycle import Approvals
+from pm_agent.broker import ib
 from pm_agent.brain.pm import JournalNote, ReviewAction
 from pm_agent.config import Limits, Mandate, Schedule, Settings
 from pm_agent.cycle import PMCycle
@@ -340,7 +341,8 @@ async def test_exit_sized_to_agent_qty_only(env):
     assert x.stop_price is None
 
 
-async def test_trim_sized_within_agent_qty(env):
+async def test_trim_sized_within_agent_qty(env, monkeypatch):
+    monkeypatch.setattr(ib, "TRIMS_ENABLED", True)
     env.agent_entry(stk("AAA"), 6)
     env.broker.add_position(pos(stk("AAA"), 16))
     env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
@@ -470,3 +472,142 @@ async def test_journal_llm_down_still_saves(tmp_path):
     e = Env(tmp=tmp_path, llm=llm)
     await e.cycle.journal()
     assert e.store.latest_journal()
+
+
+# ---------- fix round 1: budgets across proposals, dedupe, minors ----------
+
+NEUTRAL_VIEW = RegimeView(regime="neutral", summary="mixed", key_risks=[])
+
+
+def entry(inst, qty, state, *, exposure=1_000.0, max_loss=50.0, kind="entry") -> Proposal:
+    return Proposal(created_at=NOW, kind=kind, instrument=inst, side="BUY", qty=qty,
+                    limit_price=100.0, stop_price=95.0, max_loss_usd=max_loss,
+                    exposure_usd=exposure, memo=stock_memo(inst.symbol), verdict=PASS,
+                    regime="neutral", state=state)
+
+
+async def test_gross_budget_counts_earlier_proposals_in_cycle(tmp_path):
+    llm = FakeLLM(regime=NEUTRAL_VIEW, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA", "BBB", "CCC"), universe=(), llm=llm)
+    # 1500 manual + 1000 per idea vs a 60% x 5000 = 3000 neutral budget: only one fits
+    e.broker.add_position(pos(stk("MSFT"), 15))
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    subs = e.submitted()
+    assert [p.instrument.symbol for p in subs] == ["AAA"]
+    gross = [d for d in e.dropped() if "gross exposure" in d["reason"]]
+    assert {d["symbol"] for d in gross} == {"BBB", "CCC"}
+
+
+async def test_portfolio_counts_approved_and_working_not_pending(env):
+    for sym, state in (("AAA", "approved"), ("BBB", "working"), ("CCC", "pending"),
+                       ("DDD", "executing")):
+        env.store.save_proposal(entry(stk(sym), 10, state))
+    pf = await env.cycle.portfolio()
+    by = {p.instrument.symbol: p for p in pf.positions}
+    assert set(by) == {"AAA", "BBB", "DDD"}
+    assert by["AAA"].qty == 10 and by["AAA"].market_value_usd == pytest.approx(1_000.0)
+    assert by["AAA"].risk_usd == pytest.approx(50.0)
+
+
+async def test_partially_filled_working_entry_counts_remainder_only(env):
+    p = entry(stk("AAA"), 10, "working")
+    env.store.save_proposal(p)
+    env.store.log_event("fill", {"id": p.id, "kind": "entry", "order": 7, "qty": 4,
+                                 "cum_qty": 4, "price": 100.0, "ts": NOW})
+    env.broker.add_position(pos(stk("AAA"), 4))
+    pf = await env.cycle.portfolio()
+    aaa = [x for x in pf.positions if x.instrument == stk("AAA")]
+    assert sorted(x.qty for x in aaa) == [4, 6]
+    syn = next(x for x in aaa if x.qty == 6)
+    assert syn.market_value_usd == pytest.approx(600.0)
+    assert syn.risk_usd == pytest.approx(30.0)
+
+
+async def test_approval_blocked_by_earlier_unfilled_approval(env):
+    env.broker.add_position(pos(stk("MSFT"), 15))  # 1500 manual
+    env.store.save_proposal(entry(stk("AAA"), 10, "approved"))  # 1000 not yet filled
+    b = entry(stk("BBB"), 10, "pending")
+    await env.approvals.submit(b)
+    # 1500 + 1000 + 1000 > 3000 (neutral 60%)
+    assert await env.approvals.on_decision(b.id, True, 1) == "blocked"
+
+
+async def test_review_ignores_unfilled_working_entries(env):
+    env.store.save_proposal(entry(stk("AAA"), 10, "working"))
+    env.llm.handlers[ReviewAction] = ReviewAction(action="exit", new_stop=None, reason="x")
+    await env.cycle.review()
+    assert env.llm.of(ReviewAction) == []
+
+
+@pytest.mark.parametrize("kind,state", [
+    ("entry", "pending"), ("entry", "approved"), ("entry", "working"),
+    ("exit", "executing"), ("expiry_close", "pending"),
+])
+async def test_duplicate_open_proposal_drops_candidate(tmp_path, kind, state):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.store.save_proposal(entry(stk("AAA"), 5, state, kind=kind))
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert len(e.store.list_proposals()) == 1  # only the seeded one
+    assert any(d["stage"] == "duplicate" for d in e.dropped())
+    assert e.llm.of(RiskVerdict) == []
+
+
+async def test_duplicate_agent_holding_drops_candidate(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.agent_entry(stk("AAA"), 5)
+    e.broker.add_position(pos(stk("AAA"), 5))
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert e.submitted() == []
+    assert any(d["stage"] == "duplicate" and "holds" in d["reason"] for d in e.dropped())
+
+
+async def test_stock_entry_far_from_market_dropped(tmp_path):
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s, entry=110.0,
+                                                                            stop=104.0)),
+                  risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert e.submitted() == []
+    assert any("entry far from market" in d["reason"] for d in e.dropped())
+    assert llm.of(RiskVerdict) == []
+
+
+async def test_stock_without_quote_dropped(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.broker.set_quote(stk("AAA"), bid=None, ask=None, ts=NOW)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert any(d["reason"] == "no quote" for d in e.dropped())
+
+
+async def test_trim_is_advisory_while_trims_disabled(env, monkeypatch):
+    monkeypatch.setattr(ib, "TRIMS_ENABLED", False)
+    env.agent_entry(stk("AAA"), 6)
+    env.broker.add_position(pos(stk("AAA"), 6))
+    env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
+    await env.cycle.review()
+    assert env.submitted() == []
+    assert any("PM suggests trimming AAA" in t for t in env.notes.texts)
+    (adv,) = env.store.list_events("advisory")
+    assert adv["action"] == "trim"
+
+
+async def test_proposals_without_morning_notifies(env):
+    await env.cycle.proposals()
+    assert any("morning meeting" in t for t in env.notes.texts)
+
+
+async def test_review_uses_latest_filled_entry_memo(env):
+    env.agent_entry(stk("AAA"), 5, memo=stock_memo("AAA", thesis="filled thesis"))
+    env.agent_entry(stk("AAA"), 5, memo=stock_memo("AAA", thesis="later unfilled"),
+                    fill=False)
+    env.broker.add_position(pos(stk("AAA"), 5))
+    env.llm.handlers[ReviewAction] = ReviewAction(action="hold", new_stop=None, reason="ok")
+    await env.cycle.review()
+    (rv,) = env.llm.of(ReviewAction)
+    assert rv["memo"]["thesis"] == "filled thesis"

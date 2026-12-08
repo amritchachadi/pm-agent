@@ -35,6 +35,7 @@ from pm_agent.approval.format import truncate
 from pm_agent.approval.lifecycle import Approvals, Notifier
 from pm_agent.brain import pm
 from pm_agent.brain.client import LLM
+from pm_agent.broker import ib
 from pm_agent.broker.base import Broker
 from pm_agent.config import Settings
 from pm_agent.data.backdrop import Backdrop, build_backdrop
@@ -126,6 +127,13 @@ def _scaled(pos: Position, qty: float) -> Position:
                                   "risk_usd": pos.risk_usd * f})
 
 
+def _synthetic(p: Proposal, qty: float) -> Position:
+    """The unfilled ``qty`` of agent entry ``p`` as a position (values pro rata)."""
+    f = qty / p.qty if p.qty else 0.0
+    return Position(instrument=p.instrument, qty=qty, avg_cost=p.limit_price,
+                    market_value_usd=p.exposure_usd * f, risk_usd=p.max_loss_usd * f)
+
+
 def _pnl(pos: Position) -> float:
     return pos.market_value_usd - pos.qty * pos.avg_cost * pos.instrument.multiplier
 
@@ -179,13 +187,39 @@ class PMCycle:
             "date": self._today(), "symbol": symbol, "source": source, "stage": stage,
             "reason": reason})
 
+    def _entry_filled(self) -> dict[str, float]:
+        """Entry units filled per proposal id (store fill events; per order the highest
+        cum_qty seen, so a re-sent execution never counts twice)."""
+        best: dict[tuple[str, int], float] = {}
+        for ev in self._store.list_events("fill"):
+            if ev.get("kind") == "entry":
+                key = (ev["id"], ev["order"])
+                best[key] = max(best.get(key, 0.0), float(ev["cum_qty"]))
+        out: dict[str, float] = {}
+        for (pid, _), cum in best.items():
+            out[pid] = out.get(pid, 0.0) + cum
+        return out
+
     def _agent_entries(self) -> dict[Instrument, Proposal]:
-        """Latest agent entry proposal per instrument."""
+        """Per instrument, the latest agent entry that has fills (else the latest)."""
+        filled = self._entry_filled()
         out: dict[Instrument, Proposal] = {}
         for p in self._store.list_proposals():
-            if p.kind == "entry":
+            if p.kind != "entry":
+                continue
+            cur = out.get(p.instrument)
+            if cur is None or filled.get(p.id, 0) > 0 or filled.get(cur.id, 0) <= 0:
                 out[p.instrument] = p
         return out
+
+    def _duplicate(self, inst: Instrument) -> str | None:
+        """Why a new entry on ``inst`` would duplicate agent exposure, else None."""
+        for p in self._store.list_proposals(_OPEN_STATES):
+            if p.instrument == inst and p.kind in {"entry"} | _EXIT_KINDS:
+                return f"duplicate: open {p.kind} proposal {p.id[:8]} ({p.state})"
+        if self._executor.agent_held(inst) > 0:
+            return "duplicate: the agent already holds this instrument"
+        return None
 
     def _agent_qty(self, pos: Position) -> int:
         """Agent-held units of ``pos`` (long only), capped at the broker quantity."""
@@ -206,8 +240,26 @@ class PMCycle:
     # -- portfolio ---------------------------------------------------------------------
 
     async def portfolio(self) -> Portfolio:
-        """Live book: broker positions (agent SPREADs reassembled from their legs), NAV,
-        and the store's start-of-day NAV and high-water mark (current NAV if missing)."""
+        """Book for limit checks: broker positions (agent SPREADs reassembled from their
+        legs) plus the unfilled remainder of approved / executing / working agent entries
+        as synthetic positions, so earlier approvals count against every budget (pending
+        proposals are excluded: approving one must not count it twice). NAV, and the
+        store's start-of-day NAV and high-water mark (current NAV if missing)."""
+        return await self._portfolio(working=True)
+
+    def _working_entries(self) -> list[Position]:
+        filled = self._entry_filled()
+        out: list[Position] = []
+        for p in self._store.list_proposals({"approved", "executing", "working"}):
+            if p.kind != "entry":
+                continue
+            rem = p.qty - filled.get(p.id, 0.0)
+            if rem > 0:
+                out.append(_synthetic(p, rem))
+        return out
+
+    async def _portfolio(self, *, working: bool) -> Portfolio:
+        """``working=False``: what the broker actually holds (reviews, journal)."""
         positions = await self._broker.positions()
         nav = await self._broker.nav_usd()
         sod = self._store.start_of_day_nav(self._today())
@@ -216,7 +268,8 @@ class PMCycle:
             nav_usd=nav,
             start_of_day_nav_usd=nav if sod is None else sod,
             high_water_usd=nav if hwm is None else hwm,
-            positions=self._reassemble(positions),
+            positions=self._reassemble(positions)
+            + (self._working_entries() if working else []),
             as_of=self._clock(),
         )
 
@@ -329,9 +382,13 @@ class PMCycle:
 
     async def proposals(self) -> None:
         cands, self.candidates = self.candidates, []
-        if self.regime is None or not cands:
-            log.info("proposals: nothing to propose (regime=%s, %d candidates)",
-                     self.regime, len(cands))
+        if self.regime is None:
+            log.info("proposals: no regime (morning meeting not run since start)")
+            await self._notify("No entry proposals this cycle: the morning meeting has "
+                               "not run since the agent started.")
+            return
+        if not cands:
+            log.info("proposals: no candidates")
             return
         limits = self._settings.limits
         pf = await self.portfolio()
@@ -347,6 +404,10 @@ class PMCycle:
             if submitted >= limits.max_proposals_per_cycle:
                 self._drop(sym, c.source, "cap", "max proposals per cycle reached")
                 continue
+            dup = self._duplicate(c.instrument)
+            if dup:
+                self._drop(sym, c.source, "duplicate", dup)
+                continue
             try:
                 out = await self._prepare(c, pf)
             except Exception as e:
@@ -359,6 +420,9 @@ class PMCycle:
                                                       "source": c.source})
             await self._approvals.submit(out)
             submitted += 1
+            # Later candidates in this cycle are checked against this one too.
+            pf = pf.model_copy(update={"positions": [*pf.positions,
+                                                     _synthetic(out, out.qty)]})
 
     async def _prepare(self, c: Candidate, pf: Portfolio) -> Proposal | tuple[str, str]:
         """A proposal ready to submit, or ``(stage, reason)`` for a drop."""
@@ -372,6 +436,14 @@ class PMCycle:
             px = round(mid, 2)
             memo = memo.model_copy(update={"entry": px, "max_loss_per_unit": px})
             limit, stop = px, None
+        elif inst.kind == "STK":
+            mid = quote.mid
+            if mid is None:
+                return "quote", "no quote"
+            tol = s.limits.price_tolerance_stock_pct
+            if abs(memo.entry - mid) / mid * 100 > tol:
+                return "quote", (f"entry far from market: {memo.entry:g} vs mid {mid:.2f} "
+                                 f"(> {tol:g}%)")
         size = size_trade(memo, inst, pf.nav_usd, s.limits)
         if size.qty < 1:
             return "sizing", size.reason or "quantity is zero"
@@ -412,7 +484,7 @@ class PMCycle:
 
     async def review(self) -> None:
         """Review the agent's own positions. Runs even when new entries are halted."""
-        pf = await self.portfolio()
+        pf = await self._portfolio(working=False)
         entries = self._agent_entries()
         backdrop = self.backdrop
         for pos in pf.positions:
@@ -451,10 +523,18 @@ class PMCycle:
             return
         if action.action == "adjust_stop":
             self._store.log_event("advisory", {"symbol": sym, "entry": e.id,
+                                               "action": "adjust_stop",
                                                "new_stop": action.new_stop,
                                                "reason": action.reason})
             await self._notify(f"PM suggests moving stop on {sym} to {action.new_stop:g} "
                                f"(advisory, nothing sent): {action.reason}")
+            return
+        if action.action == "trim" and not ib.TRIMS_ENABLED:
+            self._store.log_event("advisory", {"symbol": sym, "entry": e.id,
+                                               "action": "trim", "new_stop": None,
+                                               "reason": action.reason})
+            await self._notify(f"PM suggests trimming {sym} (advisory, nothing sent; "
+                               f"trims are disabled): {action.reason}")
             return
 
         qty = held if action.action == "exit" else max(1, held // 2)
@@ -483,7 +563,7 @@ class PMCycle:
 
     async def journal(self) -> None:
         today = self._today()
-        pf = await self.portfolio()
+        pf = await self._portfolio(working=False)
         entries = self._agent_entries()
         sources = {ev["id"]: ev["source"] for ev in self._store.list_events("proposal_source")}
         rows: list[dict] = []
