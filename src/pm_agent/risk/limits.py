@@ -14,7 +14,8 @@ from pm_agent.config import Limits, Mandate
 from pm_agent.models import Portfolio, Position, Proposal, Quote
 
 _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
-_DEBIT_SPREADS = {"call_debit_spread", "put_debit_spread"}
+_MAX_FUTURE_S = 5
+_FUTURES_KINDS = {"FUT", "FOP"}
 
 
 class LimitCheck(NamedTuple):
@@ -66,7 +67,42 @@ def _exposure(pos: Position) -> float:
 
 
 def _same(pos: Position, p: Proposal) -> bool:
-    return pos.instrument.kind == p.instrument.kind and pos.instrument.symbol == p.instrument.symbol
+    # Per underlying symbol regardless of kind (stock + options on it add up). This is
+    # deliberately conservative for the single-position cap.
+    return pos.instrument.symbol == p.instrument.symbol
+
+
+def _check_closing(p: Proposal, pf: Portfolio) -> list[str]:
+    held = [pos for pos in pf.positions if pos.instrument == p.instrument]
+    total = sum(pos.qty for pos in held)
+    if not held or not math.isfinite(total) or total == 0:
+        return [f"no open position in {p.instrument.symbol} to {p.kind.replace('_', ' ')}"]
+    out: list[str] = []
+    closing = "SELL" if total > 0 else "BUY"
+    if p.side != closing:
+        out.append(f"{p.side} would add to the {p.instrument.symbol} position; closing side is {closing}")
+    if p.kind != "adjust_stop" and not (p.qty <= abs(total)):
+        out.append(f"quantity {p.qty} exceeds the {abs(total):g} held in {p.instrument.symbol}")
+    return out
+
+
+def _effective(p: Proposal, mid: float | None) -> tuple[float, float]:
+    """(exposure, max_loss) recomputed from the quote/stop; never below the proposal's claim."""
+    inst = p.instrument
+    exposure, loss = p.exposure_usd, p.max_loss_usd
+    if mid is not None:
+        if inst.kind == "STK":
+            exposure = max(exposure, p.qty * mid)
+        elif inst.kind in _OPTION_KINDS:
+            cost = p.qty * mid * inst.multiplier
+            exposure, loss = max(exposure, cost), max(loss, cost)
+    if p.stop_price is not None and inst.kind in {"STK", "FUT", "FOP"}:
+        at_stop = abs(p.limit_price - p.stop_price) * p.qty * inst.multiplier
+        if inst.kind in _FUTURES_KINDS:
+            exposure = max(exposure, at_stop)
+        if inst.kind != "FOP":
+            loss = max(loss, at_stop)
+    return exposure, loss
 
 
 def check_limits(
@@ -78,7 +114,7 @@ def check_limits(
     mandate: Mandate,
     liquidity: Liquidity,
     *,
-    us_etfs: frozenset[str] = frozenset(),
+    us_etfs: frozenset[str],
 ) -> LimitCheck:
     reasons: list[str] = []
     inst = p.instrument
@@ -95,7 +131,9 @@ def check_limits(
             except TypeError:
                 reasons.append("quote timestamp is invalid (timezone mismatch)")
             else:
-                if not (age <= limits.max_quote_age_s):
+                if age < -_MAX_FUTURE_S:
+                    reasons.append(f"quote timestamp is {-age:.0f}s in the future")
+                elif not (age <= limits.max_quote_age_s):
                     reasons.append(
                         f"quote is stale ({age:.0f}s old, max {limits.max_quote_age_s}s)"
                     )
@@ -103,6 +141,9 @@ def check_limits(
             reasons.append("quantity must be positive")
 
     if not is_entry:
+        # Exits must stay possible (no halt/exposure/liquidity checks), but they may
+        # only reduce an existing position: never open, flip or oversize one.
+        reasons.extend(_check_closing(p, pf))
         return LimitCheck(not reasons, reasons)
 
     # --- entry-only checks ---
@@ -115,20 +156,37 @@ def check_limits(
 
     nav = pf.nav_usd
     nav_ok = math.isfinite(nav) and nav > 0
-    exposure = p.exposure_usd
-    if not (math.isfinite(exposure) and exposure >= 0):
-        reasons.append("proposal exposure is not a valid amount")
-        exposure_ok = False
-    else:
-        exposure_ok = True
 
-    held_new = not any(_same(pos, p) for pos in pf.positions)
-    if held_new and len(pf.positions) >= limits.max_open_positions:
+    # Inputs the sizing maths relies on must be finite numbers.
+    finite = all(
+        math.isfinite(x) for x in (p.exposure_usd, p.max_loss_usd, p.limit_price)
+    ) and (p.stop_price is None or math.isfinite(p.stop_price))
+    if not finite or p.exposure_usd < 0 or p.max_loss_usd < 0:
+        reasons.append("proposal price, stop, exposure or max loss is not a valid amount")
+    if inst.kind in {"STK", "FUT"} and p.stop_price is None:
+        reasons.append(f"{inst.kind} entries require a stop price")
+    credit_ok = _is_credit_spread(p) and limits.allow_credit_spreads
+    if finite and p.limit_price <= 0 and not credit_ok:
+        reasons.append("limit price must be positive")
+
+    exposure, max_loss = (
+        _effective(p, mid) if finite else (math.inf, math.inf)
+    )
+
+    # Count distinct instruments, so adding to a held one is not a new position.
+    open_instruments = {pos.instrument for pos in pf.positions}
+    if p.instrument not in open_instruments and len(open_instruments) >= limits.max_open_positions:
         reasons.append(
-            f"{len(pf.positions)} open positions, max {limits.max_open_positions}"
+            f"{len(open_instruments)} open positions, max {limits.max_open_positions}"
         )
 
-    if nav_ok and exposure_ok:
+    if nav_ok:
+        risk_cap = nav * limits.risk_per_trade_pct / 100
+        if not (max_loss <= risk_cap + 0.01):
+            reasons.append(
+                f"max loss {max_loss:.2f} USD exceeds risk per trade "
+                f"{limits.risk_per_trade_pct:g}% of NAV ({risk_cap:.2f} USD)"
+            )
         same = sum(_exposure(pos) for pos in pf.positions if _same(pos, p))
         cap = nav * limits.max_position_pct / 100
         if not (same + exposure <= cap + 1e-9):
@@ -148,7 +206,7 @@ def check_limits(
                     f"{pct:g}% of NAV ({budget:.2f} USD)"
                 )
 
-    if inst.kind == "FUT":
+    if inst.kind in _FUTURES_KINDS:
         if not limits.futures_enabled:
             reasons.append("futures are disabled")
         if not (nav >= limits.futures_min_nav_usd):
@@ -156,7 +214,7 @@ def check_limits(
                 f"NAV {nav:.0f} USD is below the futures minimum of "
                 f"{limits.futures_min_nav_usd:g} USD"
             )
-        held = sum(pos.qty for pos in pf.positions if pos.instrument.kind == "FUT")
+        held = sum(abs(pos.qty) for pos in pf.positions if pos.instrument.kind in _FUTURES_KINDS)
         if not (held + p.qty <= limits.max_futures_contracts):
             reasons.append(
                 f"{held + p.qty:g} futures contracts exceeds max {limits.max_futures_contracts}"
@@ -211,6 +269,8 @@ def _check_option(p: Proposal, mid: float | None, limits: Limits, reasons: list[
     if not inst.legs:
         reasons.append("option legs are missing; cannot verify the position is covered")
         return
+    if inst.kind != "SPREAD" and len(inst.legs) != 1:
+        reasons.append(f"{inst.kind} instrument must have exactly one leg")
 
     longs: dict[tuple, int] = defaultdict(int)
     shorts: dict[tuple, int] = defaultdict(int)
@@ -224,14 +284,23 @@ def _check_option(p: Proposal, mid: float | None, limits: Limits, reasons: list[
     if any(longs[k] < n for k, n in shorts.items()):
         reasons.append("uncovered short option: every short leg needs a long leg of the same right and expiry")
 
-    is_credit = (
-        p.side == "SELL"
-        or not (p.limit_price >= 0)
-        or (
-            inst.kind == "SPREAD"
-            and p.memo is not None
-            and p.memo.expression not in _DEBIT_SPREADS
-        )
-    )
-    if inst.kind == "SPREAD" and is_credit and not limits.allow_credit_spreads:
+    if _is_credit_spread(p) and not limits.allow_credit_spreads:
         reasons.append("credit spread blocked: only debit spreads are allowed")
+
+
+def _is_credit_spread(p: Proposal) -> bool:
+    """Legs-based: anything that is not a clearly classified vertical debit spread."""
+    inst = p.instrument
+    if inst.kind != "SPREAD":
+        return False
+    if p.side == "SELL":
+        return True  # selling a spread to open reverses a debit into a credit
+    if len(inst.legs) != 2:
+        return True  # cannot classify
+    a, b = inst.legs
+    if a.right != b.right or a.expiry != b.expiry or a.ratio * b.ratio >= 0 or abs(a.ratio) != abs(b.ratio):
+        return True
+    long, short = (a, b) if a.ratio > 0 else (b, a)
+    if long.right == "C":
+        return not (long.strike < short.strike)
+    return not (long.strike > short.strike)

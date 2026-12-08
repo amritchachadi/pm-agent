@@ -43,9 +43,13 @@ def prop(inst=STK, kind="entry", side="BUY", qty=5, limit=100.0, max_loss=25.0,
     )
 
 
-def run(p=None, portfolio=None, q=None, limits=LIMITS, mandate=MANDATE, liq=GOOD_LIQ, **kw):
-    return check_limits(p or prop(), portfolio or pf(), q or quote(), NOW, limits, mandate,
-                        liq, **kw)
+def run(p=None, portfolio=None, q=None, limits=LIMITS, mandate=MANDATE, liq=GOOD_LIQ,
+        us_etfs=frozenset(), **kw):
+    p = p or prop()
+    if portfolio is None:  # options need a bigger NAV to fit the 1% risk cap
+        portfolio = pf() if p.instrument.kind == "STK" else pf(nav=50000, sod=50000, hwm=50000)
+    return check_limits(p, portfolio, q or quote(), NOW, limits, mandate, liq,
+                        us_etfs=us_etfs, **kw)
 
 
 def has(res, text):
@@ -107,19 +111,19 @@ def test_exit_allowed_when_halted():
 
 def test_exit_skips_liquidity_and_exposure():
     p = prop(kind="trim", side="SELL", exposure=99999.0)
-    res = run(p=p, liq=Liquidity(None, None, None))
+    res = run(p=p, portfolio=pf(positions=[pos()]), liq=Liquidity(None, None, None))
     assert res.ok, res.reasons
 
 
 def test_exit_still_needs_quote():
     p = prop(kind="exit", side="SELL")
-    res = run(p=p, q=quote(bid=None, ask=None))
+    res = run(p=p, portfolio=pf(positions=[pos()]), q=quote(bid=None, ask=None))
     assert not res.ok and has(res, "no valid quote")
 
 
 def test_adjust_stop_needs_no_quote():
     p = prop(kind="adjust_stop", side="SELL")
-    res = run(p=p, q=quote(bid=None, ask=None))
+    res = run(p=p, portfolio=pf(positions=[pos()]), q=quote(bid=None, ask=None))
     assert res.ok, res.reasons
 
 
@@ -173,7 +177,7 @@ def test_futures_disabled_blocks():
 def test_futures_nav_floor_blocks():
     lim = Limits(futures_enabled=True)
     p = prop(inst=MES, qty=1, exposure=100.0, max_loss=100.0)
-    res = run(p=p, limits=lim)
+    res = run(p=p, limits=lim, portfolio=pf())  # NAV 5000
     assert not res.ok and has(res, "15000")
 
 
@@ -231,17 +235,46 @@ def test_option_without_legs_blocks():
     assert not res.ok and has(res, "legs")
 
 
+def _spread(long_strike, short_strike, right="C"):
+    return Instrument(
+        kind="SPREAD", symbol="AAPL", multiplier=100,
+        legs=(OptionLeg(right=right, strike=long_strike, expiry=EXP, ratio=1),
+              OptionLeg(right=right, strike=short_strike, expiry=EXP, ratio=-1)),
+    )
+
+
+def _spread_prop(inst, side="BUY"):
+    return prop(inst=inst, side=side, qty=1, limit=2.0, max_loss=200.0, exposure=200.0)
+
+
 def test_credit_spread_blocks_unless_allowed():
-    p = prop(inst=SPREAD, qty=1, limit=-2.0, max_loss=200.0, exposure=200.0)
-    q = Quote(bid=-2.1, ask=-1.9, last=None, ts=NOW)
-    # mid is None for negative quotes, so test the credit flag via SELL side instead
-    p2 = prop(inst=SPREAD, side="SELL", qty=1, limit=2.0, max_loss=200.0, exposure=200.0)
-    res = run(p=p2, q=quote(1.9, 2.1))
+    bear_call = _spread(110, 100, "C")  # long higher call, short lower call = credit
+    res = run(p=_spread_prop(bear_call), q=quote(1.9, 2.1))
     assert not res.ok and has(res, "credit spread")
-    res = run(p=p2, q=quote(1.9, 2.1), limits=Limits(allow_credit_spreads=True))
+    res = run(p=_spread_prop(bear_call), q=quote(1.9, 2.1), limits=Limits(allow_credit_spreads=True))
     assert not has(res, "credit spread")
-    res = run(p=p, q=q)
+
+
+def test_put_spread_classification_from_legs():
+    assert run(p=_spread_prop(_spread(100, 90, "P")), q=quote(1.9, 2.1)).ok  # bear put debit
+    res = run(p=_spread_prop(_spread(90, 100, "P")), q=quote(1.9, 2.1))  # bull put credit
     assert has(res, "credit spread")
+
+
+def test_selling_a_spread_is_credit():
+    res = run(p=_spread_prop(_spread(100, 110), side="SELL"), q=quote(1.9, 2.1))
+    assert has(res, "credit spread")
+
+
+def test_unclassifiable_spread_blocks():
+    one_leg = Instrument(kind="SPREAD", symbol="AAPL", multiplier=100, legs=(CALL,))
+    assert has(run(p=_spread_prop(one_leg), q=quote(1.9, 2.1)), "credit spread")
+
+
+def test_multi_leg_opt_rejected():
+    inst = Instrument(kind="OPT", symbol="AAPL", multiplier=100, legs=(CALL, SHORT_CALL))
+    res = run(p=_spread_prop(inst), q=quote(1.9, 2.1))
+    assert not res.ok and has(res, "exactly one leg")
 
 
 def test_stock_adv_blocks():
@@ -286,12 +319,13 @@ def test_us_etf_allowed_when_enabled():
 
 def test_etf_exit_not_blocked():
     p = prop(inst=Instrument(kind="STK", symbol="SPY"), kind="exit", side="SELL")
-    assert run(p=p, us_etfs=frozenset({"SPY"})).ok
+    held = pos(Instrument(kind="STK", symbol="SPY"))
+    assert run(p=p, portfolio=pf(positions=[held]), us_etfs=frozenset({"SPY"})).ok
 
 
 def test_option_cost_matches_passes():
     p = prop(inst=OPT, qty=2, limit=2.0, max_loss=400.0, exposure=400.0)
-    res = run(p=p, q=quote(1.9, 2.1), portfolio=pf(nav=10000, sod=10000, hwm=10000))
+    res = run(p=p, q=quote(1.9, 2.1), portfolio=pf(nav=50000, sod=50000, hwm=50000))
     assert res.ok, res.reasons
 
 
@@ -324,3 +358,106 @@ def test_load_us_etfs_reads_shipped_list():
     etfs = load_us_etfs(Path(__file__).resolve().parents[2] / "config")
     assert "SPY" in etfs and len(etfs) >= 35
     assert all(s == s.upper() for s in etfs)
+
+
+# ---- review fixes ----
+HELD_STK = pos()  # 10 AAPL
+HELD_OPT = pos(OPT, mv=300, risk=300, qty=2)
+
+
+def test_exit_buy_unheld_blocks():
+    res = run(p=prop(kind="exit", side="BUY", qty=1000))
+    assert not res.ok and has(res, "no open position")
+
+
+def test_trim_oversell_stock_blocks():
+    res = run(p=prop(kind="trim", side="SELL", qty=100), portfolio=pf(positions=[HELD_STK]))
+    assert not res.ok and has(res, "exceeds the 10 held")
+
+
+def test_exit_wrong_side_blocks():
+    res = run(p=prop(kind="exit", side="BUY", qty=5), portfolio=pf(positions=[HELD_STK]))
+    assert not res.ok and has(res, "closing side")
+
+
+def test_oversell_option_blocks():
+    p = prop(inst=OPT, kind="exit", side="SELL", qty=5, limit=2.0)
+    res = run(p=p, portfolio=pf(positions=[HELD_OPT]), q=quote(1.9, 2.1))
+    assert not res.ok and has(res, "exceeds the 2 held")
+
+
+def test_exit_of_different_legs_not_matched():
+    other = Instrument(kind="OPT", symbol="AAPL", multiplier=100,
+                       legs=(OptionLeg(right="C", strike=105, expiry=EXP, ratio=1),))
+    p = prop(inst=other, kind="exit", side="SELL", qty=1, limit=2.0)
+    assert not run(p=p, portfolio=pf(positions=[HELD_OPT]), q=quote(1.9, 2.1)).ok
+
+
+def test_full_exit_passes():
+    p = prop(kind="exit", side="SELL", qty=10)
+    assert run(p=p, portfolio=pf(positions=[HELD_STK])).ok
+    p = prop(inst=OPT, kind="expiry_close", side="SELL", qty=2, limit=2.0)
+    assert run(p=p, portfolio=pf(positions=[HELD_OPT]), q=quote(1.9, 2.1)).ok
+
+
+def test_adjust_stop_requires_position():
+    res = run(p=prop(kind="adjust_stop", side="SELL"))
+    assert not res.ok and has(res, "no open position")
+
+
+def test_understated_stock_exposure_still_trips_cap():
+    res = run(p=prop(qty=50, exposure=1.0, max_loss=1.0), q=quote())  # 50 * 100 = 5000
+    assert not res.ok and has(res, "single position")
+
+
+def test_understated_option_exposure_still_trips_cap():
+    p = prop(inst=OPT, qty=20, limit=2.0, max_loss=1.0, exposure=1.0)  # real cost 4000
+    res = run(p=p, q=quote(1.9, 2.1), portfolio=pf(nav=10000, sod=10000, hwm=10000))
+    assert not res.ok and has(res, "single position") and has(res, "risk per trade")
+
+
+def test_risk_per_trade_blocks_stock_with_wide_stop():
+    p = prop(qty=5, max_loss=1.0, exposure=500.0)
+    p = p.model_copy(update={"stop_price": 80.0})  # real loss 100 > 50
+    res = run(p=p)
+    assert not res.ok and has(res, "risk per trade")
+
+
+def test_stock_entry_requires_stop():
+    p = prop().model_copy(update={"stop_price": None})
+    res = run(p=p)
+    assert not res.ok and has(res, "stop")
+
+
+def test_nonpositive_limit_price_blocks():
+    res = run(p=prop(limit=0.0))
+    assert not res.ok and has(res, "limit price")
+
+
+def test_fop_gated_as_futures():
+    fop = Instrument(kind="FOP", symbol="ES", multiplier=50, exchange="CME",
+                     legs=(OptionLeg(right="C", strike=5000, expiry=EXP, ratio=1),))
+    p = prop(inst=fop, qty=1, limit=2.0, max_loss=100.0, exposure=100.0)
+    p = p.model_copy(update={"stop_price": None})
+    res = run(p=p, q=quote(1.9, 2.1))
+    assert not res.ok and has(res, "futures are disabled")
+    lim = Limits(futures_enabled=True)
+    res = run(p=p, q=quote(1.9, 2.1), limits=lim, portfolio=pf(nav=20000, sod=20000, hwm=20000))
+    assert res.ok, res.reasons
+    held = pos(MES, mv=0, risk=10, qty=-1)  # short future counts by abs(qty)
+    res = run(p=p, q=quote(1.9, 2.1), limits=lim,
+              portfolio=pf(nav=20000, sod=20000, hwm=20000, positions=[held]))
+    assert has(res, "contracts")
+
+
+def test_future_dated_quote_blocks():
+    res = run(q=quote(age=-30))
+    assert not res.ok and has(res, "future")
+    assert run(q=quote(age=-2)).ok
+
+
+def test_us_etfs_is_required():
+    import pytest
+
+    with pytest.raises(TypeError):
+        check_limits(prop(), pf(), quote(), NOW, LIMITS, MANDATE, GOOD_LIQ)  # type: ignore[call-arg]
