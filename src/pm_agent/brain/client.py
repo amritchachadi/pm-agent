@@ -101,8 +101,8 @@ class ClaudeLLM:
             log.warning("llm: %s output failed validation: %d errors",
                         schema.__name__, e.error_count())
             return None
-        except Exception as e:  # noqa: BLE001 - parse must never raise
-            log.exception("llm: unexpected error for %s: %r", schema.__name__, e)
+        except Exception:  # noqa: BLE001 - parse must never raise
+            log.exception("llm: unexpected error for %s", schema.__name__)
             return None
 
         rid = getattr(resp, "_request_id", None)
@@ -131,4 +131,3 @@ class ClaudeLLM:
         rid = getattr(e, "request_id", None)  # APIStatusError only; None on connection
         log.warning("llm: %s for %s: %s request_id=%s", kind, schema.__name__,
                     type(e).__name__, rid)
-        return None
