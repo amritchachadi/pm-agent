@@ -17,8 +17,13 @@ What it does, in order:
    down to the cent), so it cannot fill. Its id starts ``SMOKE-`` and its IB order
    reference ``pm-SMOKE-``: it can't be mistaken for an agent trade.
 5. Approve: places the order, checks IB shows it working, cancels it, checks it is
-   gone. Reject or no answer: places nothing.
-6. Prints ``SMOKE OK`` only if every step passed.
+   gone, and checks IB's executions that it never filled (a filled order also vanishes
+   from the open orders). Reject or no answer: places nothing.
+6. Prints ``SMOKE OK`` only if every step passed. If the order filled it says
+   ``FILLED n AAPL: sell by hand`` and exits 1.
+
+The ``pm-`` prefix on the order reference is required: ``IBBroker.cancel`` refuses to
+touch orders without it (those are treated as the owner's manual orders).
 
 Nothing is written to the agent's database (``data/pm-agent.sqlite``): the proposal lives
 only in this process. Whatever happens after the order is sent (an error, Ctrl-C), the
@@ -37,6 +42,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
@@ -54,6 +60,7 @@ SMOKE_CLIENT_ID = 93  # the agent uses 17, the paper tests 91
 APPROVAL_TIMEOUT_S = 300.0
 WAIT_S = 15.0  # how long IB gets to show the order working / gone
 POLL_S = 0.5  # open-orders polling interval (IB pacing)
+FILL_LOOKBACK = timedelta(minutes=1)  # executions are read from before placing, minus this
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -68,6 +75,31 @@ class SmokeError(RuntimeError):
 
 class SmokeRefused(SmokeError):
     """Not a paper setup: the smoke test will not run."""
+
+
+@dataclass
+class SmokeState:
+    """What ``main`` needs to tell the owner after an interrupt."""
+
+    order_ref: str | None = None  # set once the order may have been sent
+    clean: bool = False  # confirmed: no smoke order resting AND no smoke fills
+    filled: float = 0.0  # AAPL bought by the smoke order (should stay 0)
+
+
+def filled_message(n: float) -> str:
+    return (f"FILLED {n:g} AAPL: sell by hand. The smoke order was executed, so a position "
+            f"may exist: the paper account holds {n:g} AAPL from it.")
+
+
+def interrupted_message(state: SmokeState) -> str:
+    if state.order_ref is None:
+        return "Interrupted before any order was sent; nothing to clean up."
+    if state.filled:
+        return f"Interrupted. {filled_message(state.filled)}"
+    if state.clean:
+        return "Interrupted. Cleanup confirmed: no smoke order is resting and it did not fill."
+    return (f"WARNING: interrupted before cleanup was confirmed. Cancel any {state.order_ref} "
+            "order by hand in TWS or IBKR Mobile NOW, and check for an AAPL position.")
 
 
 # --- pure helpers ---------------------------------------------------------------------
@@ -179,10 +211,19 @@ async def _poll(broker: Broker, until: Callable[[list[OpenOrder]], bool], wait_s
         await asyncio.sleep(poll_s)
 
 
-async def _cleanup(broker: Broker, p: Proposal, placed: list[int],
-                   out: Callable[[str], None], wait_s: float, poll_s: float) -> None:
+async def _fills(broker: Broker, p: Proposal, since: datetime) -> float:
+    """AAPL bought by the smoke order. Needed because open_orders drops Filled orders
+    too: an order missing from it may have filled, not been cancelled."""
+    return sum(ev.qty for ev in await broker.executions(since)
+               if ev.order_ref == p.order_ref)
+
+
+async def _cleanup(broker: Broker, p: Proposal, placed: list[int], since: datetime,
+                   state: SmokeState, out: Callable[[str], None], wait_s: float,
+                   poll_s: float) -> None:
     """Cancel every order of the smoke proposal (known ids, plus any open order with its
-    ref: place may have sent it and then failed) and confirm they are gone."""
+    ref: place may have sent it and then failed), confirm they are gone, then check for
+    fills. Sets ``state.clean`` only when both are confirmed."""
     ids = set(placed)
     try:
         ids |= {o.ib_order_id for o in _mine(await broker.open_orders(), p, set())}
@@ -198,12 +239,23 @@ async def _cleanup(broker: Broker, p: Proposal, placed: list[int],
             out(f"cleanup: cancel of order {oid} failed ({type(e).__name__}: {e})")
     gone = await _poll(broker, lambda os: not _mine(os, p, ids), wait_s, poll_s,
                        tolerate_errors=True)
-    if gone is not None:
-        out("cleanup: no smoke order is left resting at IB.")
-    else:
+    if gone is None:
         out(f"WARNING: could not confirm that the smoke order {p.order_ref} "
             f"(ids {sorted(ids) or 'unknown'}) is cancelled. Cancel it by hand in TWS or "
-            "IBKR Mobile NOW.")
+            "IBKR Mobile NOW. It may also have filled: check for an AAPL position.")
+        return
+    try:
+        n = await _fills(broker, p, since)
+    except Exception as e:
+        out(f"cleanup: no smoke order is left resting, but fills could not be checked "
+            f"({type(e).__name__}: {e}); a position may exist: check AAPL in TWS.")
+        return
+    state.filled = n
+    if n:
+        out(f"cleanup: no smoke order is left resting, but it FILLED. {filled_message(n)}")
+        return
+    state.clean = True
+    out("cleanup: no smoke order is left resting at IB, and it did not fill.")
 
 
 async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
@@ -211,8 +263,10 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
                     out: Callable[[str], None] = print,
                     timeout_s: float = APPROVAL_TIMEOUT_S, wait_s: float = WAIT_S,
                     poll_s: float = POLL_S,
-                    clock: Callable[[], datetime] = _utcnow) -> int:
+                    clock: Callable[[], datetime] = _utcnow,
+                    state: SmokeState | None = None) -> int:
     """The whole smoke test; returns the exit code. See the module docstring."""
+    state = state if state is not None else SmokeState()
     try:
         check_mode(settings)
     except SmokeRefused as e:
@@ -221,6 +275,7 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
     connected = started = sending = done = False
     placed: list[int] = []
     p: Proposal | None = None
+    since = clock()
     try:
         account = await broker.connect()
         connected = True
@@ -251,6 +306,9 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
             await _send(notifier, f"Smoke test {p.id}: {why}; nothing was placed.", out)
             return EXIT_NOT_APPROVED
 
+        # A minute of slack: IB's execution times use its own clock.
+        since = clock() - FILL_LOOKBACK
+        state.order_ref = p.order_ref
         sending = True  # from here on, the finally block cleans up
         placed = list(await broker.place_entry(p))
         out(f"Approved. Placed order(s) {placed} (ref {p.order_ref}).")
@@ -260,20 +318,26 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
             raise SmokeError(f"order {placed} not seen as working at IB within {wait_s:g}s")
         mine = _mine(seen, p, ids)
         if any(o.filled > 0 for o in mine):
-            raise SmokeError(f"the smoke order FILLED ({[o.filled for o in mine]}): you now "
-                             "hold AAPL in the paper account; sell it by hand")
+            raise SmokeError(f"the smoke order shows fills {[o.filled for o in mine]}; "
+                             "cancelling the rest")
         for o in mine:
             out(f"Working at IB: order {o.ib_order_id} {o.side} {o.qty:g} "
                 f"{o.instrument.symbol} limit {o.price}")
         for oid in sorted({o.ib_order_id for o in mine} | ids):
-            await broker.cancel(oid)
+            with contextlib.suppress(LookupError):  # gone already (e.g. just filled)
+                await broker.cancel(oid)
         ids |= {o.ib_order_id for o in mine}
         gone = await _poll(broker, lambda os: not _mine(os, p, ids), wait_s, poll_s)
         if gone is None:
             raise SmokeError(f"cancel of order(s) {sorted(ids)} not confirmed within "
                              f"{wait_s:g}s")
-        done = True
-        out("Cancelled: IB no longer lists the order.")
+        done = True  # nothing resting; whether it filled is checked next
+        n = await _fills(broker, p, since)
+        state.filled = n
+        if n:
+            raise SmokeError(filled_message(n))
+        state.clean = True
+        out("Cancelled: IB no longer lists the order, and it did not fill.")
         await _send(notifier, f"Smoke test {p.id}: placed, seen working, cancelled. "
                               "SMOKE OK", out)
         out("SMOKE OK")
@@ -283,11 +347,13 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
         return EXIT_REFUSED
     except Exception as e:
         out(f"SMOKE FAILED: {type(e).__name__}: {e}")
+        if done and state.filled:
+            await _send(notifier, f"Smoke test: {filled_message(state.filled)}", out)
         return EXIT_FAILED
     finally:
         # Runs on every exit path, including Ctrl-C (asyncio.run cancels this task).
         if sending and not done and p is not None:
-            await _cleanup(broker, p, placed, out, wait_s, poll_s)
+            await _cleanup(broker, p, placed, since, state, out, wait_s, poll_s)
         if started:
             with contextlib.suppress(Exception):
                 await notifier.stop()
@@ -332,12 +398,13 @@ def main(argv: list[str] | None = None) -> int:
 
     notifier = TelegramNotifier(secrets.telegram_bot_token, secrets.telegram_chat_id, {},
                                 portfolio)
+    state = SmokeState()
     try:
         return asyncio.run(run_smoke(settings, broker, notifier,
                                      owner_chat_id=secrets.telegram_chat_id,
-                                     timeout_s=args.timeout))
+                                     timeout_s=args.timeout, state=state))
     except KeyboardInterrupt:
-        print("Interrupted. Cleanup ran (see above); nothing should be left resting.")
+        print(interrupted_message(state))
         return EXIT_INTERRUPTED
 
 

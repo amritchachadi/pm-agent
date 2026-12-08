@@ -214,10 +214,20 @@ developer what you saw. Until item 5 passes, trims stay off.
    bot get in each other's way. Then run `uv run python scripts/smoke_paper.py`.
    - What it does: prints the account id, NAV and an AAPL quote. Then it sends you a TEST
      proposal (id starting `SMOKE-`) to BUY 1 AAPL at half the price, so it cannot fill.
-     Tap **Approve**. It places the order, checks IBKR shows it working, cancels it, and
-     checks it is gone.
+     Tap **Approve**. It places the order, checks IBKR shows it working, cancels it,
+     checks it is gone, and checks that it never filled.
+   - **The agent must stay stopped while the smoke test runs.** Start it again
+     afterwards.
    - Look for: the account starts with `DU`, and the last line is **`SMOKE OK`**.
-   - If it prints `WARNING ... Cancel it by hand`, cancel the `pm-SMOKE-...` order in TWS.
+   - If it prints `WARNING ... Cancel ... by hand`, cancel the `pm-SMOKE-...` order in
+     TWS, and check for an AAPL position.
+   - If it prints `FILLED n AAPL: sell by hand`, the test order was executed. Sell those
+     AAPL shares by hand in TWS. It never prints SMOKE OK in that case.
+   - Why the order reference starts with `pm-SMOKE-`: the agent only cancels orders
+     whose reference starts with `pm-`. Without that prefix the script could not cancel
+     its own order. `SMOKE` marks it as a test, not an agent trade.
+   - If the agent later sends `Unknown agent order pm-SMOKE-...`, a smoke order was left
+     behind. Cancel it by hand in TWS.
    - The test is never saved in the agent's database.
 2. **First real Claude call.** Watch the first 08:30 run.
    - Look for: the Heartbeat arrives and there is **no** `Regime LLM unavailable this

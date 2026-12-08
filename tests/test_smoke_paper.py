@@ -280,3 +280,110 @@ async def test_order_that_never_shows_as_working_fails_and_is_cleaned_up():
     assert code == smoke.EXIT_FAILED
     assert "not seen as working" in out
     assert fb.cancelled == [1]
+
+
+# -- fills (fix round 1) -------------------------------------------------------------------
+
+async def test_fill_between_seen_poll_and_cancel_fails_loudly_without_smoke_ok():
+    fb, note = broker(), FakeNotifier(True)
+    fb.fill_during_cancel[1] = (1, 100.0)  # IB fills it just before our cancel lands
+    state = smoke.SmokeState()
+    code, out = await run(fb, note, state=state)
+    assert code == smoke.EXIT_FAILED
+    assert "SMOKE OK" not in out
+    assert "FILLED 1 AAPL: sell by hand" in out
+    assert "position may exist" in out.splitlines()[-1]
+    assert state.filled == 1 and not state.clean
+
+
+class FillsAtOnce(FakeBroker):
+    """The entry fills (``qty``) before the script's first open-orders poll."""
+
+    fill_qty = 1.0
+
+    async def place_entry(self, p):
+        ids = await super().place_entry(p)
+        await self.emit_fill(ids[0], qty=self.fill_qty, price=100.0)
+        return ids
+
+
+async def test_fill_before_first_poll_is_reported_as_filled():
+    fb = FillsAtOnce(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    code, out = await run(fb, FakeNotifier(True))
+    assert code == smoke.EXIT_FAILED
+    assert "SMOKE OK" not in out
+    assert "FILLED 1 AAPL: sell by hand" in out
+    assert "position may exist" in out.splitlines()[-1]
+
+
+async def test_partial_fill_cancels_rest_and_last_line_says_position_may_exist():
+    fb = FillsAtOnce(account="DU123", nav=5_000.0)
+    fb.fill_qty = 0.5
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    state = smoke.SmokeState()
+    code, out = await run(fb, FakeNotifier(True), state=state)
+    assert code == smoke.EXIT_FAILED
+    assert fb.cancelled == [1] and await fb.open_orders() == []
+    assert "FILLED 0.5 AAPL: sell by hand" in out
+    last = out.splitlines()[-1]
+    assert "position may exist" in last and "no order left" not in last
+    assert state.filled == 0.5 and not state.clean
+
+
+async def test_success_marks_state_clean():
+    state = smoke.SmokeState()
+    code, _ = await run(broker(), FakeNotifier(True), state=state)
+    assert code == 0 and state.clean and state.filled == 0
+    assert state.order_ref.startswith("pm-SMOKE-")
+
+
+# -- interrupted cleanup (M3) --------------------------------------------------------------
+
+class CannotCancel(FakeBroker):
+    async def cancel(self, ib_order_id):
+        raise RuntimeError("gateway gone")
+
+    async def open_orders(self):
+        if self.placed_entries and not getattr(self, "_failed", False):
+            self._failed = True
+            raise ConnectionError("hiccup")  # forces the cleanup path
+        return await super().open_orders()
+
+
+async def test_unconfirmed_cleanup_leaves_state_dirty_and_message_warns():
+    fb = CannotCancel(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    state = smoke.SmokeState()
+    code, out = await run(fb, FakeNotifier(True), state=state)
+    assert code == smoke.EXIT_FAILED and "WARNING" in out
+    assert not state.clean
+    msg = smoke.interrupted_message(state)
+    assert "WARNING" in msg and state.order_ref in msg and "by hand" in msg
+
+
+async def test_ctrl_c_cleanup_marks_state_clean():
+    fb = Hangs(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    state = smoke.SmokeState()
+    task = asyncio.create_task(smoke.run_smoke(settings(), fb, FakeNotifier(True),
+                                               owner_chat_id=OWNER, out=lambda s: None,
+                                               poll_s=0.001, wait_s=0.2, timeout_s=1.0,
+                                               state=state))
+    await asyncio.wait_for(fb.hang.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert state.clean
+    assert "WARNING" not in smoke.interrupted_message(state)
+
+
+def test_interrupted_message_cases():
+    assert "nothing" in smoke.interrupted_message(smoke.SmokeState())
+    dirty = smoke.SmokeState(order_ref="pm-SMOKE-x")
+    assert "WARNING" in smoke.interrupted_message(dirty)
+    assert "pm-SMOKE-x" in smoke.interrupted_message(dirty)
+    filled = smoke.SmokeState(order_ref="pm-SMOKE-x", filled=1, clean=False)
+    assert "FILLED 1 AAPL" in smoke.interrupted_message(filled)
+    clean = smoke.SmokeState(order_ref="pm-SMOKE-x", clean=True)
+    assert "WARNING" not in smoke.interrupted_message(clean)
