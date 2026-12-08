@@ -1,0 +1,52 @@
+"""Integration tests against a running IB Gateway on a PAPER account.
+
+Skipped unless PM_PAPER=1. Read-only: nothing here places orders.
+Run: PM_PAPER=1 uv run pytest -m paper -v
+"""
+
+import os
+
+import pytest
+
+from pm_agent.broker.ib import IBBroker
+from pm_agent.config import Mandate
+from pm_agent.models import Instrument
+
+pytestmark = [
+    pytest.mark.paper,
+    pytest.mark.skipif(os.environ.get("PM_PAPER") != "1", reason="needs IB Gateway paper (PM_PAPER=1)"),
+]
+
+
+@pytest.fixture
+async def broker():
+    b = IBBroker(Mandate(mode="paper", live_trading=False, ib_client_id=91))
+    yield b
+    await b.disconnect()
+
+
+async def test_connect_paper_account_id_starts_DU(broker):
+    account = await broker.connect()
+    assert account.startswith("DU")
+    assert await broker.nav_usd() > 0
+
+
+async def test_quote_AAPL_has_mid(broker):
+    await broker.connect()
+    q = await broker.quote(Instrument(kind="STK", symbol="AAPL"))
+    assert q.mid is not None and q.mid > 0
+
+
+async def test_bars_SPY_250_rows(broker):
+    await broker.connect()
+    df = await broker.bars("SPY", 250)
+    assert len(df) == 250
+    assert list(df.columns) == ["open", "high", "low", "close", "volume"]
+
+
+async def test_liquidity_SPY_adv_in_shares(broker):
+    # SPY trades tens of millions of shares a day; a value near 1/100 of that would mean
+    # IB reports volume in round lots and adv needs scaling.
+    await broker.connect()
+    liq = await broker.liquidity(Instrument(kind="STK", symbol="SPY"))
+    assert liq.adv is not None and liq.adv > 10_000_000

@@ -31,4 +31,5 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = ["paper: needs a live IB paper gateway (deselect with -m 'not paper')"]
