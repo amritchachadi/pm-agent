@@ -1251,7 +1251,7 @@ async def test_ib_rejected_exit_fails_and_says_position_still_open(env):
                                        reason="Error 110: price does not conform")
     assert env.state(x) == "failed"
     text = env.notes.joined()
-    assert "REJECTED" in text and "still held" in text and "price does not conform" in text
+    assert "REJECTED" in text and "still holds 10" in text and "price does not conform" in text
     # The OCA replacement stop is untouched and still covers the holding.
     assert _stop_cover(await env.broker.open_orders()) == 10
     assert env.broker.placed_stops == []
@@ -1352,3 +1352,37 @@ def test_session_count_works_years_ahead():
     from pm_agent.execution.executor import _sessions_left
 
     assert _sessions_left(date(2031, 6, 2), date(2031, 6, 9)) == 5
+
+
+async def test_exit_cancelled_by_its_oca_stop_filling_says_nothing_left(env):
+    entry, _ = await env.filled_stock_entry()
+    env.broker.on_order_status(env.ex.on_order_status)
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x.id)
+    (exit_o,) = await env.orders(x.order_ref, "exit")
+    (oca_stop,) = await env.orders(entry.order_ref, "stop")
+    await env.broker.emit_fill(oca_stop.ib_order_id, qty=10, price=94.0)  # stopped out
+    env.broker.add_open_order(exit_o)  # IB lists the exit until its cancel is reported
+    env.notes.texts.clear()
+    await env.broker.emit_order_status(exit_o.ib_order_id, "Cancelled")
+    assert env.state(x) == "cancelled"
+    assert "nothing left to sell" in env.notes.joined()
+
+
+async def test_entry_status_settle_failure_still_tells_the_owner(env):
+    p, entry_id, _ = await _working_entry(env)
+    await env.broker.emit_fill(entry_id, qty=6, price=100.0)
+
+    async def broken():
+        raise ConnectionError("gateway")
+
+    real = env.broker.open_orders
+    env.notes.texts.clear()
+    env.broker.open_orders = broken  # type: ignore[method-assign]
+    try:
+        await env.broker.emit_order_status(entry_id, "Cancelled")
+    finally:
+        env.broker.open_orders = real  # type: ignore[method-assign]
+    assert env.state(p) == "cancelled"
+    text = env.notes.joined()
+    assert "CANCELLED at IB" in text and "6/10" in text and "FAILED" in text

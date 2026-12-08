@@ -707,12 +707,21 @@ class Executor:
                 f"{p.qty} {sym} ({p.id[:8]}) — {why}. {done}/{p.qty} filled")
         if role == "exit":
             self._exit_stops.pop(p.id, None)
-            await self._notify(f"{head}; the rest is still held and its stop stays live. "
-                               "Nothing more will be sold for it: re-propose or close by hand.")
+            # IB also cancels the exit when its OCA stop fills: say what is left.
+            held = self.agent_held(p.instrument)
+            left = (f"the agent still holds {abs(held)} and its stop stays live. Nothing "
+                    "more will be sold for it: re-propose or close by hand" if held else
+                    "the agent's records show nothing left to sell (stopped out?)")
+            await self._notify(f"{head}; {left}.")
             return
-        stops = [o for o in await self._broker.open_orders()
-                 if o.kind == "stop" and o.order_ref == p.order_ref]
-        tail = await self._settle_entry(p, done, stops, word)
+        try:
+            stops = [o for o in await self._broker.open_orders()
+                     if o.kind == "stop" and o.order_ref == p.order_ref]
+            tail = await self._settle_entry(p, done, stops, word)
+        except Exception as e:
+            log.exception("settling %s after %s failed", p.id, u.status)
+            tail = (f"; checking its stop FAILED ({type(e).__name__}: {e}), check "
+                    f"{sym} in TWS")
         await self._notify(f"{head}; nothing more will be bought{tail}.")
 
     async def _settle_entry(self, p: Proposal, final: int, stops: list[OpenOrder],
