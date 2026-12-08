@@ -63,8 +63,6 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 
-import exchange_calendars as xcals
-
 from pm_agent.approval.lifecycle import Notifier
 from pm_agent.broker.base import (
     Broker,
@@ -80,6 +78,7 @@ from pm_agent.broker.base import (
 )
 from pm_agent.config import Settings
 from pm_agent.models import Instrument, Position, Proposal, ProposalState
+from pm_agent.scheduler import sessions_left
 from pm_agent.store import Store
 
 log = logging.getLogger(__name__)
@@ -110,11 +109,7 @@ def _proposal_id(order_ref: str) -> str:
 
 def _sessions_left(today: date, expiry: date) -> int:
     """NYSE sessions after ``today`` up to and including ``expiry``."""
-    if expiry <= today:
-        return 0
-    cal = xcals.get_calendar("XNYS")
-    return len(cal.sessions_in_range((today + timedelta(days=1)).isoformat(),
-                                     expiry.isoformat()))
+    return sessions_left(today, expiry)
 
 
 def _expiry(inst: Instrument) -> date | None:

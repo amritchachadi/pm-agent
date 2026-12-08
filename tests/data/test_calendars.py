@@ -54,3 +54,16 @@ async def test_shipped_econ_calendar_parses():
     # window starting the day before the 2026-12-09 FOMC decision
     got = await econ_events(date(2026, 12, 8), cfg_dir=CFG)
     assert "2026-12-09 FOMC decision" in got
+
+
+async def test_earnings_session_lookup_works_years_ahead():
+    """Final review M1: the session list must not hit the default calendar bounds."""
+    seen = []
+
+    async def fetch(d):
+        seen.append(d)
+        return {"data": {"rows": [{"symbol": "AAPL"}]}}
+
+    out = await earnings_dates(["AAPL"], today=date(2031, 6, 2), fetch=fetch)
+    assert out == {"AAPL": date(2031, 6, 2)}
+    assert len(seen) == 11

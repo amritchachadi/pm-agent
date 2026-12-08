@@ -12,9 +12,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import exchange_calendars as xcals
 import httpx
 import yaml
+
+from pm_agent.scheduler import xnys
 
 log = logging.getLogger(__name__)
 
@@ -40,11 +41,10 @@ async def _nasdaq_fetch(d: date) -> dict:
 
 def _sessions(start: date, n: int) -> list[date]:
     """``n`` + 1 NYSE sessions: ``start`` (if a session) and the next ``n`` after it."""
-    cal = xcals.get_calendar("XNYS")
     out: list[date] = []
     d = start
     while len(out) < n + 1:
-        if cal.is_session(d.isoformat()):
+        if xnys(d.year).is_session(d.isoformat()):
             out.append(d)
         d += timedelta(days=1)
     return out

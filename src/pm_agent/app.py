@@ -5,7 +5,8 @@ Startup: build everything, start Telegram (so connection problems can be reporte
 connect to IB (the account check refuses a wrong account), reconcile, then loop over
 today's timetable (``scheduler.todays_jobs``) and expire stale proposals every minute.
 Jobs run one at a time; a job that raises is logged and notified and the loop goes on.
-Started mid-day, only jobs still ahead run (proposals are never back-run).
+Started mid-day, only jobs still ahead run (proposals are never back-run; the expiry
+sweep runs with the reconcile instead).
 
 Disconnects: jobs pause, the loop reconnects with exponential backoff (capped at 60 s)
 and reconciles before any job runs again; an outage over 5 minutes in market hours is
@@ -22,11 +23,15 @@ Reconcile (IB is the source of truth):
    at startup.
 3. Agent orders unknown to the store, or live for a proposal that is no longer working,
    are reported (never cancelled).
-4. Every agent STK/FUT holding must have live agent stops (re-armed if not).
+4. While halted (/halt or drawdown), working agent entries are cancelled (a /halt
+   during an outage could not reach IB).
+5. Every agent STK/FUT holding must have live agent stops (re-armed if not).
 Only then are order-status callbacks handed to the executor (buffered until then): the
 executor's memory of its own stop cancels is lost on restart, and a stale cancel report
 must not trigger a re-arm before the stop check has run. A reconcile that fails leaves
 them buffered; the next successful one replays them after its own stop check.
+6. Last, in market hours, the option expiry sweep runs: it never waits for the 09:45
+   job (skipped when late, never back-run). It also runs at every review.
 
 An approved entry is sent only once IB is connected and reconciled, and only if no halt
 (owner or drawdown, re-checked at that moment) was set while it waited. A loop iteration
@@ -420,10 +425,30 @@ class App:
         orders = await self.broker.open_orders()
         await self._recover_proposals(orders, startup=not self._reconciled_once)
         await self._report_orders(orders)
+        await self._halt_cancel()
         await self.executor.verify_stops()
         await self._report_positions()
         self._reconciled_once = True
         await self._open_status_gate()
+        # The expiry sweep must not hang on the 09:45 job (skipped when late, not
+        # back-run after a restart). Market hours only: it needs live quotes.
+        if market_open(self.clock()):
+            await self._guard("expiry_sweep", self._expiry_sweep)
+
+    async def _expiry_sweep(self) -> None:
+        await self.executor.expiry_sweep(self._today())
+
+    async def _halt_cancel(self) -> None:
+        """While halted, no agent entry may stay working: a /halt during an outage could
+        not cancel them, so every reconcile does (the /halt path: partial fills keep a
+        stop sized to the fill). Raises only if the open orders cannot be read."""
+        halt = self.store.get_flag(HALT)
+        if halt is None:
+            return
+        n = await self.executor.cancel_working_entries("HALT")
+        if n:
+            await self._notify(f"Halted ({halt}): cancelled {n} working agent "
+                               f"entr{'y' if n == 1 else 'ies'} at reconcile.")
 
     async def _backfill(self) -> None:
         before = len(self.store.list_events("fill"))
@@ -623,7 +648,8 @@ class App:
 
     async def _job_proposals(self) -> None:
         """Entry proposals (unless halted), then the option expiry sweep: at 09:45 the
-        market is open, so expiry closes get real quotes and the owner time to answer."""
+        market is open, so expiry closes get real quotes and the owner time to answer.
+        The sweep also runs after every market-hours reconcile and at each review."""
         try:
             await self.check_drawdown()
             halt = self.store.get_flag(HALT)
@@ -635,14 +661,29 @@ class App:
             else:
                 await self.cycle.proposals()
         finally:
-            await self.executor.expiry_sweep(self._today())
+            await self._expiry_sweep()
 
     async def _job_review(self) -> None:
-        await self.check_drawdown()
-        await self.cycle.review()
+        """Reviews propose exits, so nothing may skip them: a failing drawdown check is
+        reported and the review goes on (entries stay gated at approval and send)."""
+        try:
+            try:
+                await self.check_drawdown()
+            except Exception as e:
+                log.exception("drawdown check before review failed")
+                await self._notify(f"Drawdown check failed before the review "
+                                   f"({type(e).__name__}: {e}); reviewing anyway.")
+            await self.cycle.review()
+        finally:
+            await self._expiry_sweep()
 
     async def _job_eod_cancel(self) -> None:
-        await self.executor.eod_cancel()
+        """Cancel working entries, then check every agent stop (over/under cover is
+        repaired daily, not only on reconnect)."""
+        try:
+            await self.executor.eod_cancel()
+        finally:
+            await self.executor.verify_stops()
 
     async def _job_journal(self) -> None:
         await self.cycle.journal()
@@ -724,6 +765,7 @@ class App:
                 log.warning("proposals job skipped: %s late", late)
                 await self._notify(f"Proposals skipped: {_fmt_span(late)} late "
                                    "(IB outage); no stale entries.")
+                await self._guard("expiry_sweep", self._expiry_sweep)  # never skipped
                 continue
             log.info("job %s (due %s)", name, t.astimezone(NY).strftime("%H:%M"))
             await self._guard(name, self.jobs[name])

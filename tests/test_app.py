@@ -724,3 +724,135 @@ async def test_halt_reply_lists_entries_still_being_sent(tmp_path, monkeypatch):
     app._sending.add("abcdef1234567890")  # an execution stuck in place_entry
     reply = await app.fake_notes.commands["halt"]()
     assert "Still being sent" in reply and "abcdef12" in reply
+
+
+# --- final review fixes -------------------------------------------------------------------
+
+def record_sweeps(app: App) -> list:
+    calls: list = []
+
+    async def sweep(today):
+        calls.append((today, app.clock()))
+
+    app.executor.expiry_sweep = sweep  # type: ignore[method-assign]
+    return calls
+
+
+async def test_late_start_after_proposals_still_runs_expiry_sweep(tmp_path):
+    """I2: started at 10:30 the 09:45 proposals job is never back-run, but the expiry
+    sweep must not depend on it (an ITM long option would be auto-exercised)."""
+    clock = FakeClock(ny(2026, 12, 8, 10, 30))
+    app = make_app(tmp_path, clock)
+    sweeps = record_sweeps(app)
+    clock.until = ny(2026, 12, 8, 10, 40)
+    await app.run()
+    assert sweeps and sweeps[0][0] == date(2026, 12, 8)
+
+
+async def test_reconcile_sweeps_in_market_hours_only(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 3, 0))  # a reconnect at night: no quotes, no sweep
+    app = make_app(tmp_path, clock)
+    sweeps = record_sweeps(app)
+    await app.start()
+    assert sweeps == []
+    clock.t = ny(2026, 12, 8, 13, 0)
+    await app.reconcile()
+    assert [d for d, _ in sweeps] == [date(2026, 12, 8)]
+
+
+async def test_proposals_skipped_as_late_still_sweeps(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 9, 30))
+    app = make_app(tmp_path, clock)
+    fb: FlakyBroker = app.fake_broker
+    sweeps = record_sweeps(app)
+    ran: list = []
+
+    async def proposals():
+        ran.append("proposals")
+
+    app.cycle.proposals = proposals  # type: ignore[method-assign]
+
+    async def outage():
+        fb.fail_connects = 41  # ~36 min of backoff: back after 10:16, proposals > 30 min late
+        await fb.emit_disconnect()
+
+    clock.at(ny(2026, 12, 8, 9, 40), outage)
+    clock.until = ny(2026, 12, 8, 10, 40)
+    await app.run()
+    assert ran == [] and "Proposals skipped" in app.fake_notes.joined()
+    # at startup (09:30, market open), after the reconnect's reconcile, and in place of
+    # the skipped job
+    late = [t for _, t in sweeps if t > ny(2026, 12, 8, 10, 15)]
+    assert len(sweeps) == 3 and len(late) == 2
+
+
+async def test_review_job_runs_expiry_sweep(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 12, 30))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    sweeps = record_sweeps(app)
+    ran: list = []
+
+    async def review():
+        ran.append("review")
+
+    app.cycle.review = review  # type: ignore[method-assign]
+    await app._job_review()
+    assert ran == ["review"] and [d for d, _ in sweeps] == [date(2026, 12, 8)]
+
+
+async def test_review_runs_even_when_drawdown_check_fails(tmp_path):
+    """M2: reviews propose exits; a NAV read error must not skip them."""
+    clock = FakeClock(ny(2026, 12, 8, 12, 30))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    record_sweeps(app)
+    ran: list = []
+
+    async def broken():
+        raise RuntimeError("no NAV")
+
+    async def review():
+        ran.append("review")
+
+    app.check_drawdown = broken  # type: ignore[method-assign]
+    app.cycle.review = review  # type: ignore[method-assign]
+    await app._job_review()
+    assert ran == ["review"]
+    assert "drawdown check failed" in app.fake_notes.joined().lower()
+
+
+async def test_reconcile_cancels_working_entries_when_halted(tmp_path):
+    """M3: /halt while IB was down could not cancel; the reconcile on reconnect does."""
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    app.executor.cancel_timeout_s = 0.2
+    p = entry(state="approved")
+    app.store.save_proposal(p)
+    await app.executor.execute(p.id)
+    assert state(app, p) == "working"
+    app.store.set_flag("halt", "owner")  # /halt during the outage: its cancel failed
+    await app.reconcile()
+    assert state(app, p) == "cancelled"
+    assert not [o for o in await app.fake_broker.open_orders() if o.kind == "entry"]
+    assert "halt" in app.fake_notes.joined().lower()
+
+
+async def test_eod_job_verifies_stops_after_cancelling_entries(tmp_path):
+    """M5: over/under-cover is repaired daily, not only on reconnect."""
+    clock = FakeClock(ny(2026, 12, 8, 15, 55))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    calls: list = []
+
+    async def eod_cancel():
+        calls.append("eod_cancel")
+
+    async def verify_stops():
+        calls.append("verify_stops")
+
+    app.executor.eod_cancel = eod_cancel  # type: ignore[method-assign]
+    app.executor.verify_stops = verify_stops  # type: ignore[method-assign]
+    await app._job_eod_cancel()
+    assert calls == ["eod_cancel", "verify_stops"]

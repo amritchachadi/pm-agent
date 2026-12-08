@@ -1345,3 +1345,10 @@ async def test_fake_exit_without_stop_refuses_more_than_held():
     assert fb.placed_exits == []
     (oid,) = await fb.place_exit(over.model_copy(update={"qty": 2}))
     assert fb.order(oid).qty == 2
+
+
+def test_session_count_works_years_ahead():
+    """Final review M1: the executor's expiry session count reuses the bounded helper."""
+    from pm_agent.execution.executor import _sessions_left
+
+    assert _sessions_left(date(2031, 6, 2), date(2031, 6, 9)) == 5

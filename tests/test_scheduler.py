@@ -46,3 +46,23 @@ def test_market_open():
     assert not market_open(datetime(2026, 12, 8, 16, 1, tzinfo=NY))
     assert not market_open(datetime(2026, 11, 27, 13, 30, tzinfo=NY))  # early close
     assert not market_open(datetime(2026, 12, 25, 11, 0, tzinfo=NY))
+
+
+# --- final review M1: one XNYS calendar helper, never out of bounds ----------------------
+
+def test_sessions_left_counts_nyse_sessions_after_today():
+    from pm_agent.scheduler import sessions_left
+
+    assert sessions_left(date(2026, 12, 8), date(2026, 12, 15)) == 5
+    assert sessions_left(date(2026, 12, 14), date(2026, 12, 15)) == 1
+    assert sessions_left(date(2026, 12, 15), date(2026, 12, 15)) == 0
+    assert sessions_left(date(2026, 12, 24), date(2026, 12, 28)) == 1  # Christmas closed
+
+
+def test_sessions_left_and_jobs_far_past_the_default_calendar_bounds():
+    """exchange_calendars' default calendar ends about a year out (DateOutOfBounds)."""
+    from pm_agent.scheduler import sessions_left
+
+    assert sessions_left(date(2031, 6, 2), date(2031, 6, 9)) == 5
+    assert sessions_left(date(2030, 12, 30), date(2031, 1, 3)) == 3  # spans a year end
+    assert todays_jobs(date(2031, 6, 3), Schedule())

@@ -20,11 +20,29 @@ EARLY_CLOSE_EOD_LEAD = timedelta(minutes=10)
 JOB_NAMES = ("morning", "proposals", "review", "eod_cancel", "journal")
 
 
-@lru_cache(maxsize=4)
-def _xnys(year: int) -> xcals.ExchangeCalendar:
-    """XNYS covering ``year`` ± 1. Keyed by year, so a process running for years never
-    asks a calendar built at startup about a date past its end (DateOutOfBounds)."""
-    return xcals.get_calendar("XNYS", start=f"{year - 1}-01-01", end=f"{year + 1}-12-31")
+@lru_cache(maxsize=8)
+def _xnys_span(first_year: int, last_year: int) -> xcals.ExchangeCalendar:
+    return xcals.get_calendar("XNYS", start=f"{first_year}-01-01", end=f"{last_year}-12-31")
+
+
+def xnys(year: int, until_year: int | None = None) -> xcals.ExchangeCalendar:
+    """XNYS covering ``year - 1`` to ``(until_year or year) + 1``. The one calendar
+    helper (scheduler, executor, limits, earnings): keyed by year, so a process running
+    for years never asks a calendar built at startup about a date past its end
+    (exchange_calendars' default bounds end about a year out: DateOutOfBounds)."""
+    return _xnys_span(year - 1, max(year, until_year or year) + 1)
+
+
+_xnys = xnys  # kept for existing callers
+
+
+def sessions_left(today: date, expiry: date) -> int:
+    """NYSE sessions after ``today`` up to and including ``expiry`` (0 if expired)."""
+    if expiry <= today:
+        return 0
+    cal = xnys(today.year, expiry.year)
+    return len(cal.sessions_in_range((today + timedelta(days=1)).isoformat(),
+                                     expiry.isoformat()))
 
 
 def _session_bounds(day: date) -> tuple[datetime, datetime] | None:
