@@ -165,7 +165,7 @@ class Executor:
                 best[ev["order"]] = max(best.get(ev["order"], 0.0), float(ev["cum_qty"]))
         return sum(best.values())
 
-    def _agent_held(self, inst: Instrument) -> int:
+    def agent_held(self, inst: Instrument) -> int:
         """Signed units the agent holds in ``inst``, from the store's fill events."""
         props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
         best: dict[tuple[str, str, int], float] = {}
@@ -264,7 +264,7 @@ class Executor:
                 orders = await self._broker.open_orders()
                 if any(o.kind == "stop" and o.order_ref == entry_ref for o in orders):
                     return  # already protected (re-armed by a concurrent path)
-                held = _cap(self._agent_held(inst),
+                held = _cap(self.agent_held(inst),
                             _broker_held(inst, await self._broker.positions()))
                 side = "SELL" if held > 0 else "BUY"
                 covered = sum(o.qty - o.filled for o in orders
@@ -490,7 +490,7 @@ class Executor:
             days = _sessions_left(today, expiry)
             if days > m.expiry_propose_days:
                 continue
-            held = _cap(self._agent_held(inst), _broker_held(inst, positions))
+            held = _cap(self.agent_held(inst), _broker_held(inst, positions))
             if held == 0:
                 continue  # no agent holding (the owner's manual contracts are not ours)
             side = "SELL" if held > 0 else "BUY"
