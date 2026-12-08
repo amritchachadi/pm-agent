@@ -861,6 +861,7 @@ class IBBroker:
         return order.orderId
 
     async def cancel(self, ib_order_id: int) -> None:
+        self._guard_mode("cancel")
         t = self._open_trade(ib_order_id)
         if not is_agent_ref(t.order.orderRef):
             raise PermissionError(f"order {ib_order_id} is the owner's manual order; not touched")

@@ -569,6 +569,15 @@ def working_stop(ib, oid=7, qty=10, price=95.0, filled=0):
 EXIT = dict(id="x1", kind="exit", side="SELL", qty=10, stop_price=None, limit_price=101.0)
 
 
+async def test_dry_run_refuses_to_cancel_even_an_agent_order():
+    ib = OrderStub()
+    working_stop(ib)  # an agent order left open from an earlier paper run
+    broker = IBBroker(Mandate(mode="dry_run"), ib=ib)
+    with pytest.raises(BrokerModeError):
+        await broker.cancel(7)
+    assert ib.cancelled == []
+
+
 async def test_place_exit_cancels_stop_then_sends_oca_pair():
     ib = OrderStub()
     held(ib)
