@@ -20,6 +20,8 @@ Recorded calls: ``placed_entries`` / ``placed_exits`` (Proposals, successful cal
 only), ``placed_stops`` ((entry order_ref, stop id)), ``cancelled`` (order IDs),
 ``stop_qty_changes`` ((order ID, qty)), ``oca_exits`` ((exit id, stop id, oca group)).
 ``fail_next_place = Exc(...)`` makes the next place_* call raise it, recording nothing.
+``fill_during_cancel[order_id] = (qty, price)`` makes that order fill (emit_fill) inside
+its ``cancel`` call before the cancel completes: the IB race at end of day.
 
 Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
 (PermissionError); place_entry refuses an order_ref that already has an open entry
@@ -83,6 +85,9 @@ class FakeBroker:
         self.oca_exits: list[tuple[int, int, str]] = []
         self.fail_next_place: Exception | None = None
         self.stop_cancel_confirms = True
+        # ib order id -> (qty, price): that order fills while its cancel is in flight
+        # (IB can execute an order before the cancel lands), then the cancel completes.
+        self.fill_during_cancel: dict[int, tuple[float, float]] = {}
         self._oca: dict[int, int] = {}  # order id -> OCA sibling id
         self._parent_of: dict[int, int] = {}  # bracket stop id -> entry id
         self._fill_cbs: list[Callable[[FillEvent], Awaitable[None]]] = []
@@ -270,8 +275,11 @@ class FakeBroker:
             raise LookupError(f"no open order {ib_order_id}")
         if not is_agent_ref(self._orders[ib_order_id].order_ref):
             raise PermissionError(f"order {ib_order_id} is the owner's manual order; not touched")
+        race = self.fill_during_cancel.pop(ib_order_id, None)
+        if race is not None:
+            await self.emit_fill(ib_order_id, qty=race[0], price=race[1])
         self.cancelled.append(ib_order_id)
-        del self._orders[ib_order_id]
+        self._orders.pop(ib_order_id, None)  # gone already if the racing fill completed it
 
     async def modify_stop_qty(self, ib_order_id: int, qty: int) -> None:
         if self.mandate is not None and self.mandate.mode == "dry_run":
@@ -319,9 +327,10 @@ class FakeBroker:
         return ev
 
     async def emit_order_status(self, ib_order_id: int, status: str) -> OrderUpdate:
-        """Status change for an order; "Cancelled"/"Inactive"/"Filled" remove it."""
+        """Status change for an order; terminal statuses (Cancelled, ApiCancelled,
+        Inactive, Rejected, Filled) remove it."""
         o = self._orders[ib_order_id]
-        if status in ("Cancelled", "ApiCancelled", "Inactive", "Filled"):
+        if status in ("Cancelled", "ApiCancelled", "Inactive", "Rejected", "Filled"):
             del self._orders[ib_order_id]
         up = OrderUpdate(order_ref=o.order_ref, ib_order_id=ib_order_id, status=status,
                          filled=o.filled, remaining=o.qty - o.filled,

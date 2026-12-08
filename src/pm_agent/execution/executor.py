@@ -4,18 +4,25 @@
 ``expiry_sweep`` are the scheduled safety sweeps. Every state change goes through the
 store's compare-and-set ``transition``, written before the order call that follows it.
 
+Agent-held quantity: the broker's position includes the owner's manual holdings, which
+the agent never protects or closes (spec §7 ownership). What the agent holds in an
+instrument is derived from the store's ``fill`` events (entry fills minus exit, expiry
+close and stop fills), capped at what the broker reports. Re-arming and expiry closes are
+sized to that, never to the broker total.
+
 Protective stops: a working agent stop that disappears without the agent having cancelled
 it (owner cancel in TWS, IB reject, an aborted exit whose cancel landed late) leaves a
-position UNPROTECTED. The executor alerts and re-arms it with ``place_stop``, sized to the
-quantity still held and not covered by other agent stops. Stops the agent cancels itself
-(eod, the broker's exit flow, the OCA stop of a fully filled exit) are remembered by
+position UNPROTECTED. The executor alerts and re-arms it with ``place_stop``, at most
+``REARM_MAX`` times per entry within ``REARM_WINDOW`` (a rejected replacement must not
+loop); past that it asks for manual action. Stops the agent cancels itself (eod at zero
+fill, the broker's exit flow, the OCA stop of a fully filled exit) are remembered by
 order ID so their cancel reports raise no alarm. That memory is in-process only.
 
-Option expiry: agent option positions (OPT, FOP, SPREAD entries the agent opened) within
-``expiry_propose_days`` NYSE sessions of expiry get one ``expiry_close`` proposal (a
-deterministic id per entry); within ``expiry_force_days`` the close is sent without
-approval, the one exception besides protective stops (spec §7). The owner's manual
-positions are never closed.
+Option expiry: agent option holdings (OPT, FOP, SPREAD) within ``expiry_propose_days``
+NYSE sessions of expiry get one ``expiry_close`` proposal (deterministic id per
+instrument); within ``expiry_force_days`` the close is sent without approval, the one
+exception besides protective stops (spec §7). A forced close whose DAY order expired
+unfilled is reconciled to ``cancelled`` and forced again by the next sweep.
 
 Notifications go to the owner for failures, fills and cancels; a failing notifier never
 breaks a flow.
@@ -38,7 +45,6 @@ from pm_agent.broker.base import (
     OpenOrder,
     OrderUpdate,
     is_agent_ref,
-    parse_order_ref,
 )
 from pm_agent.config import Settings
 from pm_agent.models import Instrument, Position, Proposal, ProposalState
@@ -50,14 +56,20 @@ _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
 _BRACKET_KINDS = {"STK", "FUT"}  # entries that carry a protective GTC stop
 _EXIT_KINDS = {"exit", "trim", "expiry_close"}
 _STOP_GONE = {"Cancelled", "ApiCancelled", "Inactive", "Rejected"}
-# Expiry close states the force step may take over: not approved (yet), or a failed try.
-_FORCE_FROM: set[ProposalState] = {"pending", "expired", "rejected", "blocked", "failed"}
+# Expiry close states the force step may take over. The real gate is the agent-held
+# quantity (store fills), so a filled or day-expired close is forced again only if the
+# agent still holds contracts.
+_FORCE_FROM: set[ProposalState] = {"pending", "expired", "rejected", "blocked", "failed",
+                                   "cancelled", "filled"}
 _MAX_WINDOW_CAL_DAYS = 31  # skip the session count for expiries far outside any window
+REARM_MAX = 1
+REARM_WINDOW = timedelta(minutes=30)
 
 
-def expiry_close_id(entry_id: str) -> str:
-    """Deterministic id of the expiry close for an entry: at most one per position."""
-    return uuid.uuid5(uuid.NAMESPACE_URL, f"pm-agent/expiry_close/{entry_id}").hex
+def expiry_close_id(inst: Instrument) -> str:
+    """Deterministic id of the expiry close of an instrument: one per position."""
+    return uuid.uuid5(uuid.NAMESPACE_URL,
+                      f"pm-agent/expiry_close/{inst.model_dump_json()}").hex
 
 
 def _proposal_id(order_ref: str) -> str:
@@ -79,9 +91,9 @@ def _expiry(inst: Instrument) -> date | None:
     return inst.expiry
 
 
-def _held(inst: Instrument, positions: list[Position]) -> int:
-    """Signed units held. A SPREAD (reported by IB as option legs) counts the complete
-    spreads present across its legs; incomplete or mismatched legs count 0."""
+def _broker_held(inst: Instrument, positions: list[Position]) -> int:
+    """Signed units the broker reports (agent + owner). A SPREAD (reported by IB as
+    option legs) counts the complete spreads across its legs; mismatched legs count 0."""
     if inst.kind != "SPREAD":
         return int(sum(p.qty for p in positions if p.instrument == inst))
     kind = "OPT" if inst.exchange == "SMART" else "FOP"
@@ -94,6 +106,13 @@ def _held(inst: Instrument, positions: list[Position]) -> int:
         return 0
     n = int(min(abs(u) for u in units))
     return n if units[0] > 0 else -n
+
+
+def _cap(agent: int, broker: int) -> int:
+    """Agent-held units the broker confirms: same sign, smaller magnitude."""
+    if agent == 0 or broker == 0 or (agent > 0) != (broker > 0):
+        return 0
+    return agent if abs(agent) <= abs(broker) else broker
 
 
 class Executor:
@@ -112,10 +131,12 @@ class Executor:
         self._settings = settings
         self._submit = submit
         self._clock = clock
+        self.cancel_timeout_s = 10.0  # eod: wait this long for a parent cancel to land
         self._own_cancels: set[int] = set()  # stop IDs our own flows cancelled
         self._exit_stops: dict[str, tuple[int, float]] = {}  # exit id -> (OCA stop, qty)
         self._stop_px: dict[int, float] = {}  # last seen price of agent stops
         self._rearm_locks: dict[str, asyncio.Lock] = {}
+        self._rearms: dict[str, list[datetime]] = {}  # entry ref -> re-arm attempt times
 
     # -- helpers -----------------------------------------------------------------------
 
@@ -134,6 +155,29 @@ class Executor:
         self._store.transition(p.id, {"executing"}, "failed", note=reason)
         await self._notify(f"FAILED {p.kind} {p.side} {p.qty} {p.instrument.symbol} "
                            f"({p.id[:8]}): {reason}")
+
+    def _filled(self, proposal_id: str, kind: str) -> float:
+        """Units filled on ``proposal_id``'s orders of role ``kind`` (store fill events;
+        per order the highest cum_qty seen, so a re-sent execution never counts twice)."""
+        best: dict[int, float] = {}
+        for ev in self._store.list_events("fill"):
+            if ev.get("id") == proposal_id and ev.get("kind") == kind:
+                best[ev["order"]] = max(best.get(ev["order"], 0.0), float(ev["cum_qty"]))
+        return sum(best.values())
+
+    def _agent_held(self, inst: Instrument) -> int:
+        """Signed units the agent holds in ``inst``, from the store's fill events."""
+        props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
+        best: dict[tuple[str, str, int], float] = {}
+        for ev in self._store.list_events("fill"):
+            if ev.get("id") in props:
+                key = (ev["id"], ev["kind"], ev["order"])
+                best[key] = max(best.get(key, 0.0), float(ev["cum_qty"]))
+        total = 0.0
+        for (pid, kind, _), cum in best.items():
+            sign = 1 if props[pid].side == "BUY" else -1
+            total += -sign * cum if kind == "stop" else sign * cum  # stop: opposite side
+        return int(total)
 
     # -- execute -----------------------------------------------------------------------
 
@@ -158,8 +202,7 @@ class Executor:
         try:
             orders = await self._broker.open_orders()
             self._remember(orders)
-            mine = [o for o in orders
-                    if (parsed := parse_order_ref(o.order_ref)) and parsed[0] == p.order_ref]
+            mine = [o for o in orders if o.order_ref == p.order_ref]
             if mine:  # placed before a crash/restart: adopt, never send twice
                 ids = [o.ib_order_id for o in mine]
                 self._store.log_event("order_adopted", {"id": p.id, "orders": ids})
@@ -192,7 +235,7 @@ class Executor:
         self._store.transition(p.id, {"executing"}, "working", note=f"orders {ids}")
 
     async def _recheck_stops(self, stops: list[OpenOrder]) -> None:
-        """After ExitAborted the old stops may or may not be live: re-arm the gone ones;
+        """After a failed exit the old stops may or may not be live: re-arm the gone ones;
         a live one is no longer ours to cancel, so its later cancel raises the alarm."""
         if not stops:
             return
@@ -212,6 +255,8 @@ class Executor:
 
     async def _rearm(self, entry_ref: str, inst: Instrument, qty_hint: float,
                      price: float | None, why: str) -> None:
+        """Re-arm the stop of ``entry_ref``, sized to the agent-held quantity not covered
+        by other agent stops (never the owner's manual holdings)."""
         lock = self._rearm_locks.setdefault(entry_ref, asyncio.Lock())
         async with lock:
             sym = inst.symbol
@@ -219,7 +264,8 @@ class Executor:
                 orders = await self._broker.open_orders()
                 if any(o.kind == "stop" and o.order_ref == entry_ref for o in orders):
                     return  # already protected (re-armed by a concurrent path)
-                held = sum(p.qty for p in await self._broker.positions() if p.instrument == inst)
+                held = _cap(self._agent_held(inst),
+                            _broker_held(inst, await self._broker.positions()))
                 side = "SELL" if held > 0 else "BUY"
                 covered = sum(o.qty - o.filled for o in orders
                               if o.kind == "stop" and o.instrument == inst and o.side == side
@@ -230,19 +276,29 @@ class Executor:
                                    f"{type(e).__name__}: {e}")
                 return
             if qty <= 0:
-                self._store.log_event("stop_not_rearmed", {"ref": entry_ref, "why": why,
-                                                           "reason": "nothing held to protect"})
+                self._store.log_event("stop_not_rearmed", {
+                    "ref": entry_ref, "why": why, "reason": "no agent holding to protect"})
                 return
             if price is None:
                 await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
                                    "no stop price known")
                 return
+            now = self._clock()
+            recent = [t for t in self._rearms.get(entry_ref, []) if now - t < REARM_WINDOW]
+            if len(recent) >= REARM_MAX:
+                self._store.log_event("stop_rearm_capped", {"ref": entry_ref, "why": why,
+                                                            "attempts": len(recent)})
+                await self._notify(f"UNPROTECTED {sym} — re-arm rejected, manual action "
+                                   f"required ({why}; {len(recent)} re-arm(s) already in the "
+                                   f"last {int(REARM_WINDOW.total_seconds() // 60)} min)")
+                return
+            self._rearms[entry_ref] = [*recent, now]
             try:
                 new_id = await self._broker.place_stop(entry_ref, inst, qty, price)
             except Exception as e:
                 log.exception("re-arm of %s failed", entry_ref)
-                self._store.log_event("stop_rearm_failed", {"ref": entry_ref, "why": why,
-                                                            "error": f"{type(e).__name__}: {e}"})
+                self._store.log_event("stop_rearm_failed", {
+                    "ref": entry_ref, "why": why, "error": f"{type(e).__name__}: {e}"})
                 await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
                                    f"{type(e).__name__}: {e}")
                 return
@@ -302,7 +358,8 @@ class Executor:
 
     async def eod_cancel(self) -> None:
         """Cancel working entries (no carry-over, spec §7). A partly filled entry keeps
-        its stop, resized to the filled quantity (re-armed if it is gone)."""
+        its stop, resized to the final filled quantity (re-armed if it is gone). Also
+        reconciles working exits whose DAY order is gone."""
         try:
             orders = await self._broker.open_orders()
         except Exception as e:
@@ -323,38 +380,84 @@ class Executor:
                 log.exception("eod cancel of %s failed", p.id)
                 await self._notify(f"EOD cancel FAILED for {p.instrument.symbol} "
                                    f"({p.id[:8]}): {type(e).__name__}: {e}")
+        await self._reconcile_exits(orders)
+
+    async def _await_gone(self, ib_order_id: int) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.cancel_timeout_s
+        while True:
+            if all(o.ib_order_id != ib_order_id for o in await self._broker.open_orders()):
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.1)
 
     async def _eod_one(self, p: Proposal, entry: OpenOrder, stops: list[OpenOrder]) -> None:
-        filled = int(entry.filled)
         sym = p.instrument.symbol
         self._store.log_event("eod_cancel", {"id": p.id, "order": entry.ib_order_id,
-                                             "filled": filled, "qty": p.qty})
-        if filled == 0:
+                                             "filled_before": entry.filled, "qty": p.qty})
+        await self._broker.cancel(entry.ib_order_id)
+        # A fill can land while the cancel is in flight: decide on the final quantity only.
+        if not await self._await_gone(entry.ib_order_id):
+            await self._notify(f"EOD cancel of {sym} entry {entry.ib_order_id} not confirmed "
+                               f"within {self.cancel_timeout_s:g}s; its stop was left as is "
+                               f"({p.id[:8]})")
+            return
+        final = int(max(entry.filled, self._filled(p.id, "entry")))
+        self._store.log_event("eod_cancel_done", {"id": p.id, "filled": final})
+        if final >= p.qty:
+            self._store.transition(p.id, {"working"}, "filled",
+                                   note="filled while eod cancel was in flight")
+            return
+        if final == 0:
             self._own_cancels.update(s.ib_order_id for s in stops)
-            await self._broker.cancel(entry.ib_order_id)
             for s in stops:  # IB cancels the bracket child with its parent
                 with contextlib.suppress(LookupError):
                     await self._broker.cancel(s.ib_order_id)
-            note = "eod unfilled"
-            text = f"EOD: cancelled unfilled {p.side} {p.qty} {sym} ({p.id[:8]})"
-        else:
-            await self._broker.cancel(entry.ib_order_id)
-            if stops:
-                stop = stops[0]
-                try:
-                    await self._broker.modify_stop_qty(stop.ib_order_id, filled)
-                except LookupError:
-                    await self._rearm(p.order_ref, p.instrument, filled,
-                                      stop.price if stop.price is not None else p.stop_price,
-                                      why="eod: stop gone after partial fill")
-            elif p.stop_price is not None and p.instrument.kind in _BRACKET_KINDS:
-                await self._rearm(p.order_ref, p.instrument, filled, p.stop_price,
-                                  why="eod: no stop after partial fill")
-            note = f"partial {filled}/{p.qty}"
+            if self._store.transition(p.id, {"working"}, "cancelled", note="eod unfilled"):
+                await self._notify(f"EOD: cancelled unfilled {p.side} {p.qty} {sym} "
+                                   f"({p.id[:8]})")
+            return
+        protected = p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None
+        if stops:
+            stop = stops[0]
+            price = stop.price if stop.price is not None else p.stop_price
+            live = {o.ib_order_id for o in await self._broker.open_orders()}
+            try:
+                if stop.ib_order_id not in live:
+                    raise LookupError(f"stop {stop.ib_order_id} gone")
+                await self._broker.modify_stop_qty(stop.ib_order_id, final)
+            except LookupError:
+                await self._rearm(p.order_ref, p.instrument, final, price,
+                                  why="eod: stop gone after partial fill")
+        elif protected:
+            await self._rearm(p.order_ref, p.instrument, final, p.stop_price,
+                              why="eod: no stop after partial fill")
+        if self._store.transition(p.id, {"working"}, "cancelled",
+                                  note=f"partial {final}/{p.qty}"):
             text = (f"EOD: cancelled the rest of {p.side} {p.qty} {sym} ({p.id[:8]}); "
-                    f"{filled} filled, stop sized to {filled}")
-        self._store.transition(p.id, {"working"}, "cancelled", note=note)
-        await self._notify(text)
+                    f"{final} filled")
+            if stops or protected:
+                text += f", stop sized to {final}"
+            await self._notify(text)
+
+    async def _reconcile_exits(self, orders: list[OpenOrder]) -> None:
+        """Working exit/trim/expiry_close proposals with no live order: the DAY order
+        expired (or filled unseen). Filled per the store ⇒ filled, else cancelled."""
+        live = {o.order_ref for o in orders}
+        for p in self._store.list_proposals({"working"}):
+            if p.kind not in _EXIT_KINDS or p.order_ref in live:
+                continue
+            done = self._filled(p.id, "exit")
+            if done >= p.qty:
+                self._store.transition(p.id, {"working"}, "filled", note="filled (reconciled)")
+                continue
+            if (self._store.transition(p.id, {"working"}, "cancelled",
+                                       note=f"day expired ({done:g}/{p.qty} filled)")
+                    and p.kind == "expiry_close"):
+                await self._notify(f"Expiry close of {p.instrument.symbol} did not fill "
+                                   f"({done:g}/{p.qty}); the DAY order expired. The next "
+                                   f"expiry sweep will close it again ({p.id[:8]})")
 
     # -- option expiry -----------------------------------------------------------------
 
@@ -362,37 +465,36 @@ class Executor:
         m = self._settings.mandate
         try:
             positions = await self._broker.positions()
+            orders = await self._broker.open_orders()
         except Exception as e:
-            await self._notify(f"Expiry sweep failed: could not read positions "
+            await self._notify(f"Expiry sweep failed: could not read the account "
                                f"({type(e).__name__}: {e})")
             return
-        used: dict[Instrument, int] = {}
-        for e in self._store.list_proposals({"working", "filled", "cancelled"}):
-            inst = e.instrument
-            if e.kind != "entry" or inst.kind not in _OPTION_KINDS:
-                continue
+        await self._reconcile_exits(orders)
+        entries: dict[Instrument, Proposal] = {}  # latest agent option entry per instrument
+        for e in self._store.list_proposals():
+            if e.kind == "entry" and e.instrument.kind in _OPTION_KINDS:
+                entries[e.instrument] = e
+        for inst, e in entries.items():
             expiry = _expiry(inst)
             if expiry is None or (expiry - today).days > _MAX_WINDOW_CAL_DAYS:
                 continue
             days = _sessions_left(today, expiry)
             if days > m.expiry_propose_days:
                 continue
-            held = _held(inst, positions)
-            free = abs(held) - used.get(inst, 0)
-            qty = min(e.qty, free)
-            if qty <= 0:
-                continue
-            used[inst] = used.get(inst, 0) + qty
+            held = _cap(self._agent_held(inst), _broker_held(inst, positions))
+            if held == 0:
+                continue  # no agent holding (the owner's manual contracts are not ours)
             side = "SELL" if held > 0 else "BUY"
             try:
                 if days <= m.expiry_force_days:
-                    await self._force_close(e, side, qty, expiry, days)
-                elif self._store.get_proposal(expiry_close_id(e.id)) is None:
-                    await self._propose_close(e, side, qty)
+                    await self._force_close(e, side, abs(held), expiry, days)
+                elif self._store.get_proposal(expiry_close_id(inst)) is None:
+                    await self._propose_close(e, side, abs(held))
             except Exception as exc:
-                log.exception("expiry handling of %s failed", e.id)
-                await self._notify(f"Expiry close FAILED for {inst.symbol} expiring {expiry} "
-                                   f"({e.id[:8]}): {type(exc).__name__}: {exc}")
+                log.exception("expiry handling of %s failed", inst)
+                await self._notify(f"Expiry close FAILED for {inst.symbol} expiring {expiry}: "
+                                   f"{type(exc).__name__}: {exc}")
 
     async def _close_price(self, inst: Instrument, side: str, marketable: bool) -> float:
         q = await self._broker.quote(inst)
@@ -404,43 +506,53 @@ class Executor:
         raise LookupError(f"no usable quote for {inst.symbol}")
 
     def _close_proposal(self, e: Proposal, side: str, qty: int, price: float) -> Proposal:
-        return Proposal(id=expiry_close_id(e.id), created_at=self._clock(), kind="expiry_close",
-                        instrument=e.instrument, side=side, qty=qty, limit_price=price,  # type: ignore[arg-type]
-                        stop_price=None, max_loss_usd=0.0, exposure_usd=0.0, memo=None,
-                        verdict=None, regime=e.regime)
+        return Proposal(id=expiry_close_id(e.instrument), created_at=self._clock(),
+                        kind="expiry_close", instrument=e.instrument, side=side,  # type: ignore[arg-type]
+                        qty=qty, limit_price=price, stop_price=None, max_loss_usd=0.0,
+                        exposure_usd=0.0, memo=None, verdict=None, regime=e.regime)
 
     async def _propose_close(self, e: Proposal, side: str, qty: int) -> None:
         price = await self._close_price(e.instrument, side, marketable=False)
         p = self._close_proposal(e, side, qty, price)
+        if self._store.get_proposal(p.id) is not None:
+            return  # created while the quote was awaited
         self._store.log_event("expiry_close_proposed", {"id": p.id, "entry": e.id,
                                                         "qty": qty, "limit": price})
         await self._submit(p)
 
     async def _force_close(self, e: Proposal, side: str, qty: int, expiry: date,
                            days: int) -> None:
-        cid = expiry_close_id(e.id)
+        cid = expiry_close_id(e.instrument)
+        pre = self._store.get_proposal(cid)
+        if pre is not None and pre.state not in _FORCE_FROM:
+            return  # approved, executing or working: a close is in flight
+        price = await self._close_price(e.instrument, side, marketable=True)
+        # No await from here to the CAS: an approval that landed during the quote await
+        # is seen now, and none can land between this check, the save and the CAS.
         existing = self._store.get_proposal(cid)
         if existing is not None and existing.state not in _FORCE_FROM:
-            return  # approved, in flight, done, or dry-run cancelled
-        price = await self._close_price(e.instrument, side, marketable=True)
+            return
         p = self._close_proposal(e, side, qty, price)
         if existing is not None:  # content only; save_proposal keeps the stored state
             p = p.model_copy(update={"created_at": existing.created_at,
                                      "state": existing.state})
         self._store.save_proposal(p)
-        from_states = _FORCE_FROM if existing is not None else {"pending"}
+        from_states: set[ProposalState] = {existing.state} if existing else {"pending"}
         if not self._store.transition(cid, from_states, "executing",
                                       note=f"auto_close_exception: {days} trading day(s) "
                                            "to expiry, not approved"):
             return
+        overrides = existing is not None and existing.state == "rejected"
         self._store.log_event("auto_close_exception", {
             "id": cid, "entry": e.id, "symbol": e.instrument.symbol, "expiry": expiry,
-            "days_left": days, "side": side, "qty": qty, "limit": price})
+            "days_left": days, "side": side, "qty": qty, "limit": price,
+            "prior_state": existing.state if existing else None})
         await self._run(p)
         state = self._store.get_proposal(cid).state  # type: ignore[union-attr]
+        why = "you rejected the close; overriding" if overrides else "not approved"
         if state == "working":
             await self._notify(f"AUTO-CLOSE {e.instrument.symbol} (expires {expiry}, "
-                               f"{days} trading day(s) left, not approved): {side} {qty} "
+                               f"{days} trading day(s) left, {why}): {side} {qty} "
                                f"@ {price:g} sent ({cid[:8]})")
         elif state == "cancelled":
             await self._notify(f"AUTO-CLOSE {e.instrument.symbol} (expires {expiry}) due, "

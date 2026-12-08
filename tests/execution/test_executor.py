@@ -1,9 +1,8 @@
-import json
 from datetime import UTC, date, datetime
 
 import pytest
 
-from pm_agent.broker.base import ExitAborted, OpenOrder, OrderUpdate
+from pm_agent.broker.base import ExitAborted, FillEvent, OpenOrder, OrderUpdate
 from pm_agent.config import Limits, Mandate, Schedule, Settings
 from pm_agent.execution.executor import Executor, expiry_close_id
 from pm_agent.models import Instrument, OptionLeg, Position, Proposal
@@ -62,10 +61,25 @@ class Env:
 
         self.submit = submit
         self.ex = self.new_executor()
+        self.broker.on_fill(self.ex.on_fill)  # as wired in production (Task 12)
 
     def new_executor(self) -> Executor:
-        return Executor(self.broker, self.store, self.notes, self.settings, self.submit,
-                        lambda: self.now)
+        ex = Executor(self.broker, self.store, self.notes, self.settings, self.submit,
+                      lambda: self.now)
+        ex.cancel_timeout_s = 0.3
+        return ex
+
+    async def seed_fill(self, p: Proposal, qty: float, kind: str = "entry",
+                        order: int = 900) -> None:
+        """Record a fill of ``p`` as the broker callback would (orders placed earlier)."""
+        await self.ex.on_fill(FillEvent(order_ref=p.order_ref, ib_order_id=order,
+                                        qty=float(qty), cum_qty=float(qty), price=2.0,
+                                        ts=NOW, kind=kind))  # type: ignore[arg-type]
+
+    def option_position(self, inst: Instrument, qty: float) -> None:
+        self.broker.add_position(Position(instrument=inst, qty=qty, avg_cost=2.0,
+                                          market_value_usd=qty * 200.0,
+                                          risk_usd=abs(qty) * 200.0))
 
     def add(self, state: str = "approved", **kw) -> Proposal:
         d = dict(created_at=NOW, kind="entry", instrument=STK, side="BUY", qty=10,
@@ -80,9 +94,7 @@ class Env:
         return self.store.get_proposal(p.id).state
 
     def events(self, kind: str) -> list[dict]:
-        rows = self.store._conn.execute(
-            "SELECT json FROM events WHERE kind=? ORDER BY id", (kind,)).fetchall()
-        return [json.loads(r["json"]) for r in rows]
+        return self.store.list_events(kind)
 
     def last_note(self, p: Proposal) -> str:
         return [e for e in self.events("transition") if e["id"] == p.id][-1]["note"]
@@ -163,6 +175,7 @@ async def test_eod_cancel_resizes_stop_to_filled(env):
     (entry,) = await env.orders(p.order_ref, "entry")
     (stop,) = await env.orders(p.order_ref, "stop")
     await env.broker.emit_fill(entry.ib_order_id, qty=6, price=100.0)
+    env.notes.texts.clear()
 
     await env.ex.eod_cancel()
 
@@ -177,12 +190,13 @@ async def test_eod_cancel_resizes_stop_to_filled(env):
 async def test_expiry_proposes_then_forces(env):
     entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None,
                     max_loss_usd=400.0, exposure_usd=400.0)
-    env.broker.add_position(Position(instrument=OPT, qty=2, avg_cost=2.0,
-                                     market_value_usd=400.0, risk_usd=400.0))
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 2)
+    env.notes.texts.clear()
 
     await env.ex.expiry_sweep(date(2026, 12, 8))  # 5 trading days left: propose
     (prop,) = env.submitted
-    assert prop.id == expiry_close_id(entry.id)
+    assert prop.id == expiry_close_id(OPT)
     assert (prop.kind, prop.side, prop.qty, prop.instrument) == ("expiry_close", "SELL", 2, OPT)
     assert prop.limit_price == pytest.approx(2.0)
     assert env.broker.placed_exits == []
@@ -358,7 +372,7 @@ async def test_external_stop_cancel_rearms(env):
     assert "UNPROTECTED AAPL" in env.notes.joined()
 
 
-@pytest.mark.parametrize("status", ["ApiCancelled", "Inactive"])
+@pytest.mark.parametrize("status", ["ApiCancelled", "Inactive", "Rejected"])
 async def test_stop_rejected_or_api_cancelled_rearms(env, status):
     entry, stop_id = await env.filled_stock_entry()
     env.broker.on_order_status(env.ex.on_order_status)
@@ -392,7 +406,6 @@ async def test_stop_status_ignored_for_own_cancel_manual_and_flat(env):
 
 async def test_oca_stop_cancel_after_full_exit_fill_is_not_rearmed(env):
     entry, stop_id = await env.filled_stock_entry()
-    env.broker.on_fill(env.ex.on_fill)
     env.broker.on_order_status(env.ex.on_order_status)
     x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
     await env.ex.execute(x.id)
@@ -410,7 +423,6 @@ async def test_oca_stop_cancel_after_full_exit_fill_is_not_rearmed(env):
 # --- on_fill -------------------------------------------------------------------------------
 
 async def test_on_fill_partial_then_full(env):
-    env.broker.on_fill(env.ex.on_fill)
     p = env.add(qty=10)
     await env.ex.execute(p.id)
     (entry,) = await env.orders(p.order_ref, "entry")
@@ -423,7 +435,6 @@ async def test_on_fill_partial_then_full(env):
 
 
 async def test_on_fill_ignores_manual_orders(env):
-    env.broker.on_fill(env.ex.on_fill)
     env.broker.add_open_order(OpenOrder(order_ref="", ib_order_id=88, instrument=STK,
                                         side="BUY", qty=5, filled=0, kind="entry", price=90.0))
     await env.broker.emit_fill(88, qty=5, price=90.0)
@@ -477,9 +488,10 @@ async def test_eod_cancel_leaves_filled_and_other_states(env):
 async def test_expiry_outside_window_and_non_options_ignored(env):
     far = Instrument(kind="OPT", symbol="MSFT", multiplier=100.0,
                      legs=(OptionLeg(right="C", strike=400, expiry=date(2026, 12, 16), ratio=1),))
-    env.add(state="filled", instrument=far, qty=1, stop_price=None, limit_price=2.0)
-    env.broker.add_position(Position(instrument=far, qty=1, avg_cost=2.0,
-                                     market_value_usd=200.0, risk_usd=200.0))
+    far_entry = env.add(state="filled", instrument=far, qty=1, stop_price=None,
+                        limit_price=2.0)
+    await env.seed_fill(far_entry, 1)
+    env.option_position(far, 1)
     p, _ = await env.filled_stock_entry()
     await env.ex.expiry_sweep(date(2026, 12, 8))  # 6 sessions left; stock never
     assert env.submitted == []
@@ -495,13 +507,14 @@ async def test_expiry_ignores_owner_manual_option(env):
 async def test_expiry_force_without_prior_proposal_and_spread(env):
     entry = env.add(state="filled", instrument=SPREAD, qty=1, limit_price=3.2, stop_price=None,
                     max_loss_usd=320.0, exposure_usd=320.0)
+    await env.seed_fill(entry, 1)
     env.broker.add_position(Position(instrument=LEG_LONG, qty=1, avg_cost=5.0,
                                      market_value_usd=500.0, risk_usd=500.0))
     env.broker.add_position(Position(instrument=LEG_SHORT, qty=-1, avg_cost=1.8,
                                      market_value_usd=-180.0, risk_usd=180.0))
     await env.ex.expiry_sweep(date(2026, 12, 14))
     (placed,) = env.broker.placed_exits
-    assert placed.id == expiry_close_id(entry.id)
+    assert placed.id == expiry_close_id(SPREAD)
     assert (placed.instrument, placed.side, placed.qty) == (SPREAD, "SELL", 1)
     assert placed.limit_price == pytest.approx(3.0)
     assert env.events("auto_close_exception")
@@ -510,8 +523,8 @@ async def test_expiry_force_without_prior_proposal_and_spread(env):
 
 async def test_expiry_force_respects_approved_in_flight(env):
     entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
-    env.broker.add_position(Position(instrument=OPT, qty=2, avg_cost=2.0,
-                                     market_value_usd=400.0, risk_usd=400.0))
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 2)
     await env.ex.expiry_sweep(date(2026, 12, 8))
     (prop,) = env.submitted
     assert env.store.transition(prop.id, {"pending"}, "approved", note="owner approved")
@@ -526,8 +539,136 @@ async def test_expiry_force_in_dry_run_places_nothing():
     e = Env(mode="dry_run")
     e.broker.mandate = e.settings.mandate
     e.broker.set_quote(OPT, bid=1.9, ask=2.1)
-    e.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
-    e.broker.add_position(Position(instrument=OPT, qty=2, avg_cost=2.0,
-                                   market_value_usd=400.0, risk_usd=400.0))
+    entry = e.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    await e.seed_fill(entry, 2)
+    e.option_position(OPT, 2)
     await e.ex.expiry_sweep(date(2026, 12, 14))
     assert e.broker.placed_exits == []
+
+
+# --- fix round 1 ---------------------------------------------------------------------------
+
+async def test_expiry_never_closes_manual_with_zero_fill_cancelled_entry(env):
+    env.add(state="cancelled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    env.option_position(OPT, 3)  # the owner's own contracts
+    await env.ex.expiry_sweep(date(2026, 12, 8))
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    assert env.submitted == [] and env.broker.placed_exits == []
+
+
+async def test_expiry_never_closes_manual_after_agent_exited(env):
+    entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    await env.seed_fill(entry, 2)
+    x = env.add(state="filled", kind="exit", instrument=OPT, side="SELL", qty=2,
+                limit_price=2.0, stop_price=None)
+    await env.seed_fill(x, 2, kind="exit", order=901)
+    env.option_position(OPT, 3)  # only the owner's contracts remain
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    assert env.broker.placed_exits == []
+
+
+async def test_expiry_closes_only_agent_part_of_partial_fill(env):
+    entry = env.add(state="cancelled", instrument=OPT, qty=5, limit_price=2.0, stop_price=None)
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 5)  # 2 agent + 3 owner
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    (placed,) = env.broker.placed_exits
+    assert (placed.side, placed.qty) == ("SELL", 2)
+
+
+async def test_eod_fill_during_cancel_resizes_stop_not_cancels(env):
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    env.broker.fill_during_cancel[entry.ib_order_id] = (4, 100.0)  # snapshot said 0 filled
+    await env.ex.eod_cancel()
+    assert stop.ib_order_id not in env.broker.cancelled
+    assert env.broker.order(stop.ib_order_id).qty == 4
+    assert env.state(p) == "cancelled" and env.last_note(p) == "partial 4/10"
+
+
+async def test_eod_full_fill_during_cancel_keeps_stop(env):
+    env.broker.on_order_status(env.ex.on_order_status)
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    env.broker.fill_during_cancel[entry.ib_order_id] = (10, 100.0)
+    await env.ex.eod_cancel()
+    assert stop.ib_order_id not in env.broker.cancelled
+    assert env.broker.order(stop.ib_order_id).qty == 10
+    assert env.state(p) == "filled"
+    # Its later loss is still an alarm: it was never marked as our own cancel.
+    await env.broker.emit_order_status(stop.ib_order_id, "Cancelled")
+    assert len(env.broker.placed_stops) == 1
+
+
+async def test_no_rearm_over_manual_shares_after_unfilled_bracket_cancel(env):
+    env.broker.on_order_status(env.ex.on_order_status)
+    env.broker.add_position(Position(instrument=STK, qty=10, avg_cost=90.0,
+                                     market_value_usd=1000.0, risk_usd=1000.0))  # owner's
+    p = env.add()
+    await env.ex.execute(p.id)
+    (stop,) = await env.orders(p.order_ref, "stop")
+    await env.broker.emit_order_status(stop.ib_order_id, "Cancelled")  # owner cancels in TWS
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED" not in env.notes.joined()
+
+
+async def test_rejected_replacement_stop_does_not_loop(env):
+    entry, stop_id = await env.filled_stock_entry()
+    env.broker.on_order_status(env.ex.on_order_status)
+    await env.broker.emit_order_status(stop_id, "Rejected")
+    ((_, new_id),) = env.broker.placed_stops
+    await env.broker.emit_order_status(new_id, "Rejected")
+    assert len(env.broker.placed_stops) == 1
+    assert "re-arm rejected, manual action required" in env.notes.joined()
+
+
+async def test_force_close_keeps_terms_of_approval_landing_during_quote(env):
+    entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 2)
+    await env.ex.expiry_sweep(date(2026, 12, 8))
+    (prop,) = env.submitted
+    real_quote = env.broker.quote
+
+    async def quote_while_owner_approves(inst):
+        assert env.store.transition(prop.id, {"pending"}, "approved", note="owner approved")
+        return await real_quote(inst)
+
+    env.broker.quote = quote_while_owner_approves  # type: ignore[method-assign]
+    await env.ex.expiry_sweep(date(2026, 12, 14))
+    stored = env.store.get_proposal(prop.id)
+    assert stored.state == "approved"
+    assert (stored.limit_price, stored.qty) == (prop.limit_price, prop.qty)
+    assert env.broker.placed_exits == [] and env.events("auto_close_exception") == []
+
+
+async def test_forced_close_expired_unfilled_is_forced_again(env):
+    entry = env.add(state="filled", instrument=OPT, qty=2, limit_price=2.0, stop_price=None)
+    await env.seed_fill(entry, 2)
+    env.option_position(OPT, 2)
+    await env.ex.expiry_sweep(date(2026, 12, 14))  # T-1: forced
+    (first,) = env.broker.placed_exits
+    (exit_o,) = await env.orders(first.order_ref, "exit")
+    await env.ex.eod_cancel()  # 15:55: the DAY order is still live, nothing reconciled
+    assert env.state(first) == "working"
+    await env.broker.emit_order_status(exit_o.ib_order_id, "Cancelled")  # DAY expiry
+    await env.ex.expiry_sweep(date(2026, 12, 15))  # T-0
+    assert "did not fill" in env.notes.joined()
+    assert len(env.broker.placed_exits) == 2
+    assert env.state(first) == "working"
+    assert len(env.events("auto_close_exception")) == 2
+
+
+async def test_eod_reconciles_expired_exit(env):
+    entry, _ = await env.filled_stock_entry()
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x.id)
+    (exit_o,) = await env.orders(x.order_ref, "exit")
+    await env.broker.emit_order_status(exit_o.ib_order_id, "Cancelled")
+    await env.ex.eod_cancel()
+    assert env.state(x) == "cancelled"
+    assert env.last_note(x).startswith("day expired")

@@ -140,6 +140,14 @@ class Store:
                 (_now(), kind, json.dumps(payload, default=str)),
             )
 
+    def list_events(self, kind: str) -> list[dict]:
+        """Payloads of every event of ``kind``, oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT json FROM events WHERE kind=? ORDER BY id", (kind,)
+            ).fetchall()
+            return [json.loads(r["json"]) for r in rows]
+
     # -- nav ---------------------------------------------------------------
 
     def record_nav(self, d: date, nav_usd: float) -> None:
