@@ -63,10 +63,13 @@ from pm_agent.broker.base import (
     OrderKind,
     OrderUpdate,
     StatusCallback,
+    StopRole,
     check_account,
     is_agent_ref,
     parse_order_ref,
     role_order_ref,
+    stop_order_ref,
+    stop_room,
 )
 from pm_agent.config import Mandate
 from pm_agent.models import Instrument, OptionLeg, Position, Proposal, Quote
@@ -239,14 +242,15 @@ def build_exit_order(p: Proposal, next_id: Callable[[], int]) -> Order:
 
 
 def build_stop_order(entry_order_ref: str, side: str, qty: float, stop_price: float,
-                     next_id: Callable[[], int]) -> Order:
-    """Stand-alone GTC protective stop for the position opened by ``entry_order_ref``."""
+                     next_id: Callable[[], int], role: StopRole = "stop") -> Order:
+    """Stand-alone GTC protective stop for the position opened by ``entry_order_ref``
+    (ref ``<entry_order_ref>:<role>``)."""
     if parse_order_ref(entry_order_ref) != (entry_order_ref, "entry"):
         raise ValueError(f"{entry_order_ref!r} is not an agent entry order_ref")
     if not qty > 0 or not (_price(stop_price)):
         raise ValueError("stop needs a positive qty and price")
     return StopOrder(side, qty, stop_price, orderId=next_id(), tif="GTC",
-                     orderRef=role_order_ref(entry_order_ref, "stop"), transmit=True)
+                     orderRef=stop_order_ref(entry_order_ref, role), transmit=True)
 
 
 def build_protected_exit(p: Proposal, entry_order_ref: str, stop_price: float,
@@ -806,27 +810,29 @@ class IBBroker:
         return [exit_o.orderId, stop_o.orderId]
 
     async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
-                         stop_price: float) -> int:
-        """Capped at the held qty minus what other agent stops already cover."""
+                         stop_price: float, *, agent_qty: int | None = None,
+                         role: StopRole = "stop") -> int:
+        """Refuses a qty above ``stop_room`` (the same definition the executor uses):
+        the caller's agent quantity (capped at the held position) minus the live agent
+        stop cover on that side."""
         self._guard_mode("place_stop")
         if instrument.kind not in _PLACE_STOP_KINDS:
             raise ValueError(f"no broker stops for {instrument.kind}")
         async with self._lock(entry_order_ref), self._lock(instrument):
-            self._refuse_duplicate(role_order_ref(entry_order_ref, "stop"))
+            self._refuse_duplicate(stop_order_ref(entry_order_ref, role))
             held = await self._held_qty(instrument)
             if held == 0:
                 raise LookupError(f"no {instrument.symbol} position to protect")
             side = "SELL" if held > 0 else "BUY"
-            covered = sum(s.qty - s.filled for s in await self._agent_stops(instrument)
-                          if s.side == side)
-            room = abs(held) - covered
+            cap = abs(held) if agent_qty is None else min(abs(agent_qty), abs(held))
+            room = stop_room(cap, await self._agent_stops(instrument), instrument, side)
             if qty > room:
-                raise ValueError(f"stop qty {qty} exceeds uncovered held qty {max(room, 0):g}")
+                raise ValueError(f"stop qty {qty} exceeds uncovered agent qty {max(room, 0):g}")
             order = build_stop_order(entry_order_ref, side, qty, stop_price,
-                                     self._ib.client.getReqId)
+                                     self._ib.client.getReqId, role)
             c = await self._contract(instrument)
             self._ib.placeOrder(c, order)
-        log.info("placed stop %s: %s", entry_order_ref, order.orderId)
+        log.info("placed stop %s (%s): %s", entry_order_ref, role, order.orderId)
         return order.orderId
 
     async def cancel(self, ib_order_id: int) -> None:

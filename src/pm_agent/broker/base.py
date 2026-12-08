@@ -7,6 +7,8 @@ Every order the agent places carries an IB ``orderRef`` built from the proposal'
 
 * ``pm-<id>``       entry (the bracket parent / single entry order)
 * ``pm-<id>:stop``  protective stop attached to that entry
+* ``pm-<id>:stop2`` a second stop for that entry: the gap a bracket child may not cover
+  (a bracket child is never raised above its entry's size). Parsed as role ``stop``.
 * ``pm-<id>:exit``  exit / trim / expiry close (``<id>`` is the exit proposal's id)
 
 ``OpenOrder.order_ref`` and ``FillEvent.order_ref`` carry the proposal's ``order_ref``
@@ -31,7 +33,7 @@ SPREAD instrument is the caller's job. A SPREAD exit is sent as a BAG with the p
 side (SELL to close a debit spread, which reverses every leg's action).
 """
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, runtime_checkable
@@ -43,6 +45,7 @@ from pm_agent.models import Instrument, Position, Proposal, Quote
 from pm_agent.risk.limits import Liquidity
 
 OrderKind = Literal["entry", "stop", "exit"]
+StopRole = Literal["stop", "stop2"]
 _KINDS: tuple[OrderKind, ...] = ("entry", "stop", "exit")
 AGENT_PREFIX = "pm-"
 
@@ -113,8 +116,16 @@ def role_order_ref(order_ref: str, kind: OrderKind) -> str:
     return order_ref if kind == "entry" else f"{order_ref}:{kind}"
 
 
+def stop_order_ref(entry_order_ref: str, role: StopRole = "stop") -> str:
+    """IB orderRef of a protective stop of the entry ``entry_order_ref``."""
+    if role not in ("stop", "stop2"):
+        raise ValueError(f"unknown stop role {role!r}")
+    return f"{entry_order_ref}:{role}"
+
+
 def parse_order_ref(raw: str | None) -> tuple[str, OrderKind] | None:
-    """``(proposal order_ref, kind)`` for an agent orderRef, else None (manual order)."""
+    """``(proposal order_ref, kind)`` for an agent orderRef, else None (manual order).
+    A ``stop2`` (gap stop) parses as kind ``stop``."""
     if not raw or not raw.startswith(AGENT_PREFIX):
         return None
     base, sep, role = raw.partition(":")
@@ -122,11 +133,23 @@ def parse_order_ref(raw: str | None) -> tuple[str, OrderKind] | None:
         return base, "entry"
     if role in ("stop", "exit"):
         return base, role  # type: ignore[return-value]
+    if role == "stop2":
+        return base, "stop"
     return None
 
 
 def is_agent_ref(order_ref: str | None) -> bool:
     return bool(order_ref) and order_ref.startswith(AGENT_PREFIX)  # type: ignore[union-attr]
+
+
+def stop_room(agent_qty: float, orders: Iterable["OpenOrder"], instrument: Instrument,
+              side: str) -> float:
+    """The one definition of stop room, used by the executor and by ``place_stop``: the
+    agent quantity to protect minus what live agent stops on ``instrument`` and ``side``
+    already cover (their remaining quantity). Manual orders never count."""
+    return agent_qty - sum(o.qty - o.filled for o in orders
+                           if o.kind == "stop" and o.instrument == instrument
+                           and o.side == side and is_agent_ref(o.order_ref))
 
 
 def check_account(account: str, mandate: Mandate) -> None:
@@ -206,9 +229,13 @@ class Broker(Protocol):
         ...
 
     async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
-                         stop_price: float) -> int:
-        """GTC stop (ref ``<entry_order_ref>:stop``) on the opposite side of the held
-        position, e.g. to re-arm protection after a partly filled entry is cancelled."""
+                         stop_price: float, *, agent_qty: int | None = None,
+                         role: StopRole = "stop") -> int:
+        """GTC stop (ref ``<entry_order_ref>:<role>``) on the opposite side of the held
+        position, e.g. to re-arm protection after a partly filled entry is cancelled.
+        Refuses (ValueError) a ``qty`` above ``stop_room(agent_qty, ...)``, where
+        ``agent_qty`` is the caller's agent holding (capped at the held position;
+        ``None``: the whole held position), and (RuntimeError) a ref already open."""
         ...
 
     async def cancel(self, ib_order_id: int) -> None: ...

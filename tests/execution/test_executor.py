@@ -744,7 +744,8 @@ async def test_cancel_working_entries_keeps_stops_of_partial_fills(env):
     (a_entry,) = await env.orders(a.order_ref, "entry")
     (a_stop,) = await env.orders(a.order_ref, "stop")
     await env.broker.emit_fill(a_entry.ib_order_id, qty=4, price=100.0)
-    b = env.add(qty=5)
+    # v1 allows one agent lot per instrument: the second entry is on another symbol.
+    b = env.add(qty=5, instrument=Instrument(kind="STK", symbol="MSFT", multiplier=1.0))
     await env.ex.execute(b.id)
     n = await env.ex.cancel_working_entries(label="HALT")
     assert n == 2
@@ -834,66 +835,119 @@ async def test_halt_and_eod_cancel_do_not_overlap(env):
     assert env.state(p) == "cancelled"
 
 
-# --- Task 12 fix round 2: add-on entries working next to a settled holding ----------------
+# --- Task 12 fix round 4: one agent lot per instrument, one stop invariant ---------------
+#
+# R = abs(agent-held, capped by IB) on the closing side; S = live agent stops there.
+# Settled lot: S == R. Working lot: R <= S <= R + the entry's unfilled rest (its bracket
+# child is sized for the whole entry). Ambiguous books are only reported.
 
-async def _settled_plus_addon(env, settled_stop: int = 8):
+
+def _stop_cover(orders, inst=STK) -> float:
+    return sum(o.qty - o.filled for o in orders
+               if o.kind == "stop" and o.instrument == inst and o.order_ref.startswith("pm-"))
+
+
+async def _legacy_addon(env, settled_stop: int = 8, addon_fill: int = 0):
+    """Settled 8 plus an add-on of 4 placed before v1's single-lot rule existed."""
     p = env.add(state="filled", qty=8)
     _held_stock(env, p, filled=8, stop_qty=settled_stop)
-    q = env.add(qty=4)  # an add-on, approved and sent: bracket stop of 4
-    await env.ex.execute(q.id)
-    (q_entry,) = await env.orders(q.order_ref, "entry")
-    (q_stop,) = await env.orders(q.order_ref, "stop")
+    q = env.add(state="working", qty=4)
+    q_entry, q_stop = await env.broker.place_entry(q)
+    if addon_fill:
+        await env.broker.emit_fill(q_entry, qty=addon_fill, price=100.0)
     return p, q, q_entry, q_stop
 
 
-async def test_verify_stops_keeps_settled_stop_beside_unfilled_addon(env):
-    _, _, _, q_stop = await _settled_plus_addon(env)
+async def test_c1_single_settled_lot_lost_stop_is_rearmed_in_full(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=10)
+    del env.broker._orders[700]  # lost while the agent was down: no status ever seen
     await env.ex.verify_stops()
-    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
-    assert env.broker.order(700).qty == 8 and env.broker.order(q_stop.ib_order_id).qty == 4
-    assert "OVER-PROTECTED" not in env.notes.joined()
+    ((ref, new_id),) = env.broker.placed_stops
+    assert ref == p.order_ref
+    assert (env.broker.order(new_id).qty, env.broker.order(new_id).price) == (10, 95.0)
+    assert env.broker.cancelled == []
 
 
-async def test_verify_stops_keeps_stops_beside_partly_filled_addon(env):
-    _, _, q_entry, q_stop = await _settled_plus_addon(env)
-    await env.broker.emit_fill(q_entry.ib_order_id, qty=2, price=100.0)  # held 10
-    env.notes.texts.clear()
-    await env.ex.verify_stops()
-    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
-    assert env.broker.order(700).qty == 8 and env.broker.order(q_stop.ib_order_id).qty == 4
-    assert "no agent holding" not in env.notes.joined()
-    assert "OVER-PROTECTED" not in env.notes.joined()
-
-
-async def test_verify_stops_tops_up_short_settled_stop_beside_addon(env):
-    """The add-on's unfilled bracket must not hide 4 unprotected settled shares."""
-    await _settled_plus_addon(env, settled_stop=4)
-    await env.ex.verify_stops()
-    assert env.broker.stop_qty_changes == [(700, 8)]
-    assert "UNPROTECTED AAPL" in env.notes.joined()
-
-
-# --- Task 12 fix round 3: net cover of working entries ------------------------------------
-
-async def test_addon_whose_bracket_fired_does_not_shrink_settled_stop(env):
-    """Settled 8 with stop 8; add-on of 10: 6 filled, then its bracket stop sold those 6
-    while the parent still works. The agent holds 8: the settled stop must stay at 8."""
-    _settled = env.add(state="filled", qty=8)
-    _held_stock(env, _settled, filled=8, stop_qty=8)
+async def test_c2_working_entry_without_stop_gets_its_filled_part_protected(env):
     q = env.add(qty=10)
     await env.ex.execute(q.id)
     (q_entry,) = await env.orders(q.order_ref, "entry")
     (q_stop,) = await env.orders(q.order_ref, "stop")
-    await env.broker.emit_fill(q_entry.ib_order_id, qty=6, price=100.0)
-    await env.broker.emit_fill(q_stop.ib_order_id, qty=6, price=95.0)
-    assert env.ex.agent_held(STK) == 8
+    await env.broker.emit_fill(q_entry.ib_order_id, qty=4, price=100.0)
+    del env.broker._orders[q_stop.ib_order_id]  # bracket stop gone, no status seen
     await env.ex.verify_stops()
-    assert env.broker.stop_qty_changes == [] and env.broker.cancelled == []
-    assert env.broker.order(700).qty == 8
-    assert "UNPROTECTED" not in env.notes.joined()
+    ((ref, new_id),) = env.broker.placed_stops
+    assert ref == q.order_ref and env.broker.order(new_id).qty == 4
+    assert env.broker.cancelled == [] and env.ex._own_cancels == set()
+    assert env.broker.order(q_entry.ib_order_id).kind == "entry"  # entry left working
 
 
-async def test_verify_stops_never_raises_a_working_bracket_child(env):
+async def test_i1_exit_cancels_working_entry_first_and_never_oversells(env):
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    await env.broker.emit_fill(entry.ib_order_id, qty=6, price=100.0)
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    await env.ex.execute(x.id)
+    assert entry.ib_order_id in env.broker.cancelled
+    assert env.broker.stop_qty_changes == [(stop.ib_order_id, 6)]
+    assert env.state(p) == "cancelled" and env.last_note(p) == "partial 6/10"
+    (sent,) = env.broker.placed_exits
+    assert sent.id == x.id and sent.qty == 6
+    assert env.store.get_proposal(x.id).qty == 6
+    assert env.state(x) == "working"
+    orders = await env.broker.open_orders()
+    assert [o for o in orders if o.kind == "entry"] == []
+    assert _stop_cover(orders) == env.ex.agent_held(STK) == 6
+    (exit_o,) = await env.orders(x.order_ref, "exit")
+    await env.broker.emit_fill(exit_o.ib_order_id, qty=6, price=101.0)
+    assert env.state(x) == "filled" and env.ex.agent_held(STK) == 0
+    assert _stop_cover(await env.broker.open_orders()) == 0
+
+
+async def test_exit_fails_closed_when_working_entry_cancel_not_confirmed(env):
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    await env.broker.emit_fill(entry.ib_order_id, qty=6, price=100.0)
+
+    async def cancel_never_lands(oid: int) -> None:
+        env.broker.cancelled.append(oid)
+
+    env.broker.cancel = cancel_never_lands  # type: ignore[method-assign]
+    x = env.add(kind="exit", side="SELL", qty=6, stop_price=None)
+    await env.ex.execute(x.id)
+    assert env.state(x) == "failed" and env.broker.placed_exits == []
+    assert "working entry" in env.last_note(x)
+
+
+async def test_addon_entry_refused_in_v1(env):
+    held, _ = await env.filled_stock_entry()
+    q = env.add(qty=5)
+    await env.ex.execute(q.id)
+    assert env.state(q) == "failed" and env.last_note(q) == "add-on not supported in v1"
+    assert [p.id for p in env.broker.placed_entries] == [held.id]
+    assert "add-on not supported in v1" in env.notes.joined()
+
+
+async def test_second_entry_beside_working_or_approved_entry_refused(env):
+    first = env.add(qty=10)
+    await env.ex.execute(first.id)  # working, nothing filled: agent holds 0
+    second = env.add(qty=3)
+    await env.ex.execute(second.id)
+    assert env.state(second) == "failed"
+    assert env.last_note(second) == "add-on not supported in v1"
+    msft = Instrument(kind="STK", symbol="MSFT", multiplier=1.0)
+    env.add(qty=1, instrument=msft)  # approved, not yet executed
+    third = env.add(qty=1, instrument=msft)
+    await env.ex.execute(third.id)
+    assert env.state(third) == "failed"
+    assert len(env.broker.placed_entries) == 1
+
+
+async def test_short_working_child_raised_up_to_r(env):
     q = env.add(qty=10)
     await env.ex.execute(q.id)
     (q_entry,) = await env.orders(q.order_ref, "entry")
@@ -902,28 +956,171 @@ async def test_verify_stops_never_raises_a_working_bracket_child(env):
     from dataclasses import replace
     env.broker._orders[q_stop.ib_order_id] = replace(q_stop, qty=2.0)  # shrunk outside
     await env.ex.verify_stops()
-    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
-    assert "check manually" in env.notes.joined()
+    assert env.broker.stop_qty_changes == [(q_stop.ib_order_id, 6)]
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED AAPL" in env.notes.joined()
 
 
-async def test_leftover_settled_stop_beside_addon_is_cancelled_not_misreported(env):
-    """The settled position was exited (its stop left over); the agent's 4 are all the
-    working add-on's, under its own bracket."""
-    p = env.add(state="filled", qty=5)
-    _held_stock(env, p, filled=5, stop_qty=5)
-    x = env.add(state="filled", kind="exit", side="SELL", qty=5, stop_price=None)
-    env.store.log_event("fill", {"id": x.id, "kind": "exit", "order": 601, "qty": 5,
-                                 "cum_qty": 5, "price": 101.0, "ts": "x"})
-    env.broker._positions.clear()
-    q = env.add(qty=10)
-    await env.ex.execute(q.id)
-    (q_entry,) = await env.orders(q.order_ref, "entry")
-    await env.broker.emit_fill(q_entry.ib_order_id, qty=4, price=100.0)
-    assert env.ex.agent_held(STK) == 4
+async def test_working_child_never_raised_above_entry_qty_gap_gets_own_stop(env):
+    """Records hold 12 for a working entry of 10 (a duplicated execution, say): the
+    bracket child stops at 10 and the other 2 get a separate stop."""
+    q = env.add(state="working", qty=10)
+    q_entry, q_stop = await env.broker.place_entry(q)
+    from dataclasses import replace
+    env.broker._orders[q_entry] = replace(env.broker.order(q_entry), filled=6.0)
+    env.broker._orders[q_stop] = replace(env.broker.order(q_stop), qty=8.0)
+    for order, cum in ((600, 10), (601, 2)):
+        env.store.log_event("fill", {"id": q.id, "kind": "entry", "order": order, "qty": cum,
+                                     "cum_qty": cum, "price": 100.0, "ts": "x"})
+    env.broker.add_position(Position(instrument=STK, qty=12, avg_cost=100.0,
+                                     market_value_usd=1200.0, risk_usd=1200.0))
     await env.ex.verify_stops()
-    assert 700 in env.broker.cancelled
-    assert "no agent holding" not in env.notes.joined()
+    assert env.broker.stop_qty_changes == [(q_stop, 10)]
+    ((ref, gap_id),) = env.broker.placed_stops
+    assert ref == q.order_ref and env.broker.order(gap_id).qty == 2
+    assert env.broker.raw_ref(gap_id) == f"{q.order_ref}:stop2"
+    assert _stop_cover(await env.broker.open_orders()) == 12
+
+
+async def test_over_stop_shrunk_to_r_largest_first(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=6, stop_qty=10)
+    env.broker.add_open_order(OpenOrder(order_ref=p.order_ref, ib_order_id=701, instrument=STK,
+                                        side="SELL", qty=3, filled=0, kind="stop", price=95.0))
+    await env.ex.verify_stops()
+    assert env.broker.cancelled == []  # R > 0: nothing cancelled
+    assert _stop_cover(await env.broker.open_orders()) == 6
+    assert env.broker.stop_qty_changes[0][0] == 700  # the largest first
     assert "OVER-PROTECTED AAPL" in env.notes.joined()
+
+
+async def test_over_stop_cancelled_only_when_agent_holds_nothing(env):
+    """The agent exited; the owner holds 10 of their own. The leftover stop would sell
+    the owner's shares: cancelled (R is 0 and the records say nothing is held)."""
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=10)
+    x = env.add(state="filled", kind="exit", side="SELL", qty=10, stop_price=None)
+    env.store.log_event("fill", {"id": x.id, "kind": "exit", "order": 601, "qty": 10,
+                                 "cum_qty": 10, "price": 101.0, "ts": "x"})
+    await env.ex.verify_stops()
+    assert env.broker.cancelled == [700]
+    assert 700 in env.ex._own_cancels
+    log = env.events("stop_resized")[-1]
+    assert (log["from"], log["to"], log.get("cancelled")) == (10, 0, True)
+
+
+async def test_failed_cancel_is_not_left_in_own_cancels(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=10)
+    x = env.add(state="filled", kind="exit", side="SELL", qty=10, stop_price=None)
+    env.store.log_event("fill", {"id": x.id, "kind": "exit", "order": 601, "qty": 10,
+                                 "cum_qty": 10, "price": 101.0, "ts": "x"})
+
+    async def cancel_fails(oid: int) -> None:
+        raise RuntimeError("not connected")
+
+    env.broker.cancel = cancel_fails  # type: ignore[method-assign]
+    await env.ex.verify_stops()
+    assert 700 not in env.ex._own_cancels
+    assert "could not shrink stop 700" in env.notes.joined()
+
+
+async def test_legacy_multi_lot_is_reported_not_resized(env):
+    """C2's original shape: a leftover settled stop beside a working add-on."""
+    await _legacy_addon(env, settled_stop=4, addon_fill=2)
+    env.notes.texts.clear()
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
+    assert env.broker.cancelled == []
+    assert "UNPROTECTED/OVER-COVERED AAPL — check manually" in env.notes.joined()
+
+
+async def test_stops_on_the_opposite_side_are_reported_not_resized(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=10)
+    env.broker.add_open_order(OpenOrder(order_ref=p.order_ref, ib_order_id=702, instrument=STK,
+                                        side="BUY", qty=2, filled=0, kind="stop", price=105.0))
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.cancelled == []
+    assert "UNPROTECTED/OVER-COVERED AAPL — check manually" in env.notes.joined()
+
+
+async def test_place_stop_room_agrees_with_executor(env):
+    """The round-3 mismatch: held 8, its settled stop lost, an unfilled add-on bracket of
+    4. Never a ValueError followed by silence: legacy book, reported."""
+    _p, _q, _, _ = await _legacy_addon(env)
+    del env.broker._orders[700]
+    env.notes.texts.clear()
+    await env.ex.verify_stops()
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED/OVER-COVERED AAPL — check manually" in env.notes.joined()
+    # Single lot beside 5 manual shares: the executor's gap is exactly the broker's room.
+    env2 = Env()
+    q = env2.add(qty=10)
+    await env2.ex.execute(q.id)
+    (e2,) = await env2.orders(q.order_ref, "entry")
+    (s2,) = await env2.orders(q.order_ref, "stop")
+    env2.broker.add_position(Position(instrument=STK, qty=5, avg_cost=90.0,
+                                      market_value_usd=450.0, risk_usd=450.0))
+    await env2.broker.emit_fill(e2.ib_order_id, qty=4, price=100.0)  # held 9: 4 agent
+    del env2.broker._orders[s2.ib_order_id]
+    await env2.ex.verify_stops()
+    ((_, new_id),) = env2.broker.placed_stops
+    assert env2.broker.order(new_id).qty == 4
+    with pytest.raises(ValueError):  # one more would cover the owner's shares
+        await env2.broker.place_stop(q.order_ref, STK, 1, 95.0, agent_qty=4, role="stop2")
+    assert "re-arm failed" not in env2.notes.joined()
+
+
+async def test_single_lot_cover_invariant_grid():
+    """Small grid of single-lot books: after verify_stops the agent stop cover equals
+    the agent holding (a working lot: between it and it plus the entry's unfilled rest),
+    or the owner was asked to check manually."""
+    bad = []
+    for qty in (4, 10):
+        for filled in sorted({0, 1, qty // 2, qty}):
+            for working in (False, True):
+                if working and filled == qty:
+                    continue
+                for exited in sorted({0, filled // 2, filled}):
+                    for stop in sorted({0, 1, filled, qty, qty + 2}):
+                        e = Env()
+                        p = e.add(state="working" if working else "filled", qty=qty)
+                        if filled:
+                            e.store.log_event("fill", {"id": p.id, "kind": "entry",
+                                                       "order": 600, "qty": filled,
+                                                       "cum_qty": filled, "price": 100.0,
+                                                       "ts": "x"})
+                        if exited:
+                            x = e.add(state="filled", kind="exit", side="SELL", qty=exited,
+                                      stop_price=None)
+                            e.store.log_event("fill", {"id": x.id, "kind": "exit",
+                                                       "order": 601, "qty": exited,
+                                                       "cum_qty": exited, "price": 101.0,
+                                                       "ts": "x"})
+                        held = filled - exited
+                        if held:
+                            e.broker.add_position(Position(
+                                instrument=STK, qty=held, avg_cost=100.0,
+                                market_value_usd=held * 100.0, risk_usd=held * 100.0))
+                        if working:
+                            e.broker.add_open_order(OpenOrder(
+                                order_ref=p.order_ref, ib_order_id=500, instrument=STK,
+                                side="BUY", qty=qty, filled=filled, kind="entry",
+                                price=100.0))
+                        if stop:
+                            e.broker.add_open_order(OpenOrder(
+                                order_ref=p.order_ref, ib_order_id=700, instrument=STK,
+                                side="SELL", qty=stop, filled=0, kind="stop", price=95.0))
+                        await e.ex.verify_stops()
+                        cover = _stop_cover(await e.broker.open_orders())
+                        hi = held + (qty - filled if working else 0)
+                        ok = held <= cover <= hi
+                        if not ok and "check manually" not in e.notes.joined():
+                            bad.append((qty, filled, working, exited, stop, cover))
+                        if cover > hi and "check manually" not in e.notes.joined():
+                            bad.append(("over", qty, filled, working, exited, stop, cover))
+    assert bad == []
 
 
 async def test_verify_stops_side_follows_sign_for_short_future(env):

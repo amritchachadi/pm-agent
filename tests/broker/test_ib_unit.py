@@ -789,3 +789,40 @@ async def test_executions_maps_like_live_fills_and_drops_combo_legs():
     assert seen["filter"].time == "20261208-14:00:00"
     await broker.executions(None)
     assert seen["filter"].time == ""
+
+
+# --- Task 12 fix round 4: one definition of stop room; a distinct gap-stop ref ----------
+
+def test_stop2_ref_parses_as_a_stop():
+    from pm_agent.broker.base import stop_order_ref
+
+    assert stop_order_ref("pm-x") == "pm-x:stop"
+    assert stop_order_ref("pm-x", "stop2") == "pm-x:stop2"
+    assert parse_order_ref("pm-x:stop2") == ("pm-x", "stop")
+
+
+def test_stop_room_is_agent_qty_minus_remaining_agent_cover():
+    from pm_agent.broker.base import OpenOrder, stop_room
+
+    def stop(ref, side, qty, filled=0.0, inst=STK):
+        return OpenOrder(order_ref=ref, ib_order_id=1, instrument=inst, side=side, qty=qty,
+                         filled=filled, kind="stop", price=95.0)
+
+    other = Instrument(kind="STK", symbol="MSFT")
+    orders = [stop("pm-a", "SELL", 10, filled=4), stop("", "SELL", 50),  # manual: ignored
+              stop("pm-a", "BUY", 3), stop("pm-b", "SELL", 9, inst=other)]
+    assert stop_room(8, orders, STK, "SELL") == 2
+
+
+async def test_place_stop_room_uses_callers_agent_qty():
+    ib = OrderStub()
+    held(ib, qty=15)  # 10 agent + 5 the owner's
+    working_stop(ib, qty=6)
+    broker = IBBroker(Mandate(), ib=ib)
+    with pytest.raises(ValueError):  # 6 + 5 > the agent's 10
+        await broker.place_stop("pm-abc", STK, 5, 95.0, agent_qty=10, role="stop2")
+    oid = await broker.place_stop("pm-abc", STK, 4, 95.0, agent_qty=10, role="stop2")
+    (_, o) = ib.placed[-1]
+    assert o.orderId == oid and o.orderRef == "pm-abc:stop2"
+    with pytest.raises(RuntimeError):  # the same role twice
+        await broker.place_stop("pm-abc", STK, 1, 95.0, agent_qty=11, role="stop2")

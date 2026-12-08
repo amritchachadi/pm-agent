@@ -31,8 +31,10 @@ Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
 a working stop cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
 the stop has a fill), then opens a new stop for min(held, agent-stop coverage) plus the
 exit in one OCA group: a fill on either reduces the other. Trims raise ExitAborted
-unless ``FakeBroker(trims_enabled=True)``. place_stop is capped at held qty minus what
-other agent stops already cover.
+unless ``FakeBroker(trims_enabled=True)``. place_stop refuses a qty above
+``stop_room(min(agent_qty, held), ...)`` (the definition IBBroker and the executor
+share) and a raw ref (``<ref>:stop`` / ``<ref>:stop2``) that is already open;
+``raw_ref(order_id)`` gives an order's raw IB ref.
 """
 
 from collections.abc import Awaitable, Callable
@@ -47,8 +49,11 @@ from pm_agent.broker.base import (
     FillEvent,
     OpenOrder,
     OrderUpdate,
+    StopRole,
     check_account,
     is_agent_ref,
+    stop_order_ref,
+    stop_room,
 )
 from pm_agent.config import Mandate
 from pm_agent.models import Instrument, Position, Proposal, Quote
@@ -77,6 +82,7 @@ class FakeBroker:
         self.index_bar_frames: dict[str, pd.DataFrame] = {}
         self._positions: dict[Instrument, Position] = {}
         self._orders: dict[int, OpenOrder] = {}
+        self._raw: dict[int, str] = {}  # order id -> raw IB orderRef (role suffix kept)
         self._from_fills: set[Instrument] = set()  # positions whose risk_usd we derive
         self._next_id = 1
         self.placed_entries: list[Proposal] = []
@@ -118,12 +124,20 @@ class FakeBroker:
         self._positions[pos.instrument] = pos
         self._from_fills.discard(pos.instrument)
 
-    def add_open_order(self, order: OpenOrder) -> None:
+    def add_open_order(self, order: OpenOrder, raw_ref: str | None = None) -> None:
         self._orders[order.ib_order_id] = order
+        self._raw[order.ib_order_id] = raw_ref or self._default_raw(order.order_ref, order.kind)
         self._next_id = max(self._next_id, order.ib_order_id + 1)
 
     def order(self, ib_order_id: int) -> OpenOrder:
         return self._orders[ib_order_id]
+
+    def raw_ref(self, ib_order_id: int) -> str:
+        return self._raw[ib_order_id]
+
+    @staticmethod
+    def _default_raw(ref: str, kind: str) -> str:
+        return ref if kind == "entry" or not is_agent_ref(ref) else f"{ref}:{kind}"
 
     # --- Broker: connection & callbacks ------------------------------------------------
 
@@ -194,9 +208,10 @@ class FakeBroker:
             raise exc
 
     def _new_order(self, ref: str, inst: Instrument, side: str, qty: float,
-                   kind: str, price: float | None) -> int:
+                   kind: str, price: float | None, raw: str | None = None) -> int:
         oid = self._next_id
         self._next_id += 1
+        self._raw[oid] = raw or self._default_raw(ref, kind)
         self._orders[oid] = OpenOrder(order_ref=ref, ib_order_id=oid, instrument=inst,
                                       side=side, qty=float(qty), filled=0.0, kind=kind,  # type: ignore[arg-type]
                                       price=price)
@@ -257,24 +272,25 @@ class FakeBroker:
         return [exit_id, stop_id]
 
     async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
-                         stop_price: float) -> int:
+                         stop_price: float, *, agent_qty: int | None = None,
+                         role: StopRole = "stop") -> int:
         self._guard()
         if not is_agent_ref(entry_order_ref) or ":" in entry_order_ref:
             raise ValueError(f"{entry_order_ref!r} is not an agent entry order_ref")
         if instrument.kind not in {"STK", "FUT", "FOP"}:
             raise ValueError(f"no broker stops for {instrument.kind}")
-        if self._open(entry_order_ref, "stop"):
-            raise RuntimeError(f"an open stop for {entry_order_ref} already exists")
+        raw = stop_order_ref(entry_order_ref, role)
+        if any(self._raw.get(oid) == raw for oid in self._orders):
+            raise RuntimeError(f"an open order with ref {raw} already exists")
         held = self._held(instrument)
         if held == 0:
             raise LookupError(f"no {instrument.symbol} position to protect")
         side = "SELL" if held > 0 else "BUY"
-        covered = sum(o.qty - o.filled for o in self._orders.values()
-                      if o.kind == "stop" and o.instrument == instrument and o.side == side
-                      and is_agent_ref(o.order_ref))
-        if qty > abs(held) - covered:
-            raise ValueError(f"stop qty {qty} exceeds uncovered held qty {abs(held) - covered:g}")
-        oid = self._new_order(entry_order_ref, instrument, side, qty, "stop", stop_price)
+        cap = abs(held) if agent_qty is None else min(abs(agent_qty), abs(held))
+        room = stop_room(cap, self._orders.values(), instrument, side)
+        if qty > room:
+            raise ValueError(f"stop qty {qty} exceeds uncovered agent qty {max(room, 0):g}")
+        oid = self._new_order(entry_order_ref, instrument, side, qty, "stop", stop_price, raw)
         self.placed_stops.append((entry_order_ref, oid))
         return oid
 

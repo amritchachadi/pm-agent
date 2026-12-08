@@ -10,17 +10,27 @@ instrument is derived from the store's ``fill`` events (entry fills minus exit, 
 close and stop fills), capped at what the broker reports. Re-arming and expiry closes are
 sized to that, never to the broker total.
 
-Protective stops: a working agent stop that disappears without the agent having cancelled
-it (owner cancel in TWS, IB reject, an aborted exit whose cancel landed late) leaves a
-position UNPROTECTED. The executor alerts and re-arms it with ``place_stop``, at most
-``REARM_MAX`` times per entry within ``REARM_WINDOW`` (a rejected replacement must not
-loop); past that it asks for manual action. Stops the agent cancels itself (eod at zero
-fill, the broker's exit flow, the OCA stop of a fully filled exit) are remembered by
-order ID so their cancel reports raise no alarm. That memory is in-process only, so after
-a restart ``verify_stops`` checks every agent holding before stop-status handling resumes.
-An agent entry fill (STK/FUT) also checks for a live stop and re-arms one if it is gone
-(owner-cancelled bracket stop, a fill landing after a cancel). ``on_fill`` records each
-execution once (same order and cumulative quantity), so a backfill can replay them.
+One agent lot per instrument (v1): an entry is refused ("add-on not supported in v1")
+while the agent holds the instrument or another agent entry on it is approved, executing
+or has a live order; an exit, trim or expiry close first cancels any working agent entry
+on its instrument (the end-of-day path: the stop is resized to the final fill) and is
+sized to what the agent then holds.
+
+Protective stops: one invariant per instrument (``_cover``). R is the agent holding IB
+confirms; S the live agent stops on the closing side (remaining qty). A settled lot needs
+S == R; a working lot R <= S <= R + its entry's unfilled rest (the bracket child is sized
+for the whole entry). Short: raise the lot's stop (a working entry's stop never above its
+entry's size), else place one (``place_stop``; a gap beside a capped bracket child gets
+its own ``stop2``). Placements are limited to ``REARM_MAX`` per entry within
+``REARM_WINDOW`` (a rejected replacement must not loop). Over (``verify_stops`` only):
+shrink largest first; a stop is cancelled only when R is 0 and the agent's records hold
+nothing. More than one agent lot (legacy data) or stops on the other side: reported for a
+manual check, nothing changed. Stops the agent cancels itself (eod at zero fill, the
+broker's exit flow, the OCA stop of a fully filled exit) are remembered by order ID so
+their cancel reports raise no alarm. That memory is in-process only, so after a restart
+``verify_stops`` checks every agent holding before stop-status handling resumes. An agent
+entry fill (STK/FUT) and a lost stop run the same check (raise only). ``on_fill`` records
+each execution once (same order and cumulative quantity), so a backfill can replay them.
 
 Option expiry: agent option holdings (OPT, FOP, SPREAD) within ``expiry_propose_days``
 NYSE sessions of expiry get one ``expiry_close`` proposal (deterministic id per
@@ -48,7 +58,9 @@ from pm_agent.broker.base import (
     FillEvent,
     OpenOrder,
     OrderUpdate,
+    StopRole,
     is_agent_ref,
+    stop_room,
 )
 from pm_agent.config import Settings
 from pm_agent.models import Instrument, Position, Proposal, ProposalState
@@ -186,25 +198,6 @@ class Executor:
                    and float(e.get("cum_qty", -1)) == float(ev.cum_qty)
                    for e in self._store.list_events("fill"))
 
-    def _net_entry(self, proposal_id: str) -> float:
-        """What an entry still holds by its own orders: entry fills minus its stop's
-        fills. Exits are separate proposals (their fills are not attributed to an entry),
-        so they are not subtracted here; the IB-confirmed agent quantity caps the total."""
-        return max(0.0, self._filled(proposal_id, "entry") - self._filled(proposal_id, "stop"))
-
-    def _effective_cover(self, stops: list[OpenOrder], live_entries: set[str]) -> float:
-        """What ``stops`` protect of the current holding. A bracket stop whose entry is
-        still working is sized for that entry's eventual fill (IB will not fill it before
-        its parent), so it counts only up to what that entry still holds (net of its own
-        stop's fills)."""
-        total = 0.0
-        for o in stops:
-            rem = o.qty - o.filled
-            if o.order_ref in live_entries:
-                rem = min(rem, self._net_entry(_proposal_id(o.order_ref)))
-            total += rem
-        return total
-
     def agent_held(self, inst: Instrument) -> int:
         """Signed units the agent holds in ``inst``, from the store's fill events."""
         props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
@@ -218,6 +211,36 @@ class Executor:
             sign = 1 if props[pid].side == "BUY" else -1
             total += -sign * cum if kind == "stop" else sign * cum  # stop: opposite side
         return int(total)
+
+    def _open_lots(self, inst: Instrument, orders: list[OpenOrder]) -> list[str]:
+        """Agent entry proposals holding ``inst``: entries with a fill since the agent's
+        holding (store fills, in order) was last flat, plus entries with a live order.
+        Exits are not attributed to an entry, so this is how an exited lot drops out."""
+        props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
+        best: dict[tuple[str, str, int], float] = {}
+        total = 0.0
+        lots: list[str] = []
+        for ev in self._store.list_events("fill"):
+            p = props.get(ev.get("id"))  # type: ignore[arg-type]
+            if p is None:
+                continue
+            key = (p.id, ev["kind"], ev["order"])
+            delta = float(ev["cum_qty"]) - best.get(key, 0.0)
+            if delta <= 0:
+                continue
+            best[key] = float(ev["cum_qty"])
+            sign = 1 if p.side == "BUY" else -1
+            total += -sign * delta if ev["kind"] == "stop" else sign * delta
+            if ev["kind"] == "entry" and p.kind == "entry" and p.id not in lots:
+                lots.append(p.id)
+            if abs(total) < 1e-9:
+                lots.clear()
+        for o in orders:
+            pid = _proposal_id(o.order_ref)
+            if (o.kind == "entry" and o.instrument == inst and is_agent_ref(o.order_ref)
+                    and pid not in lots):
+                lots.append(pid)
+        return lots
 
     # -- execute -----------------------------------------------------------------------
 
@@ -250,8 +273,19 @@ class Executor:
                                        note=f"adopted open orders {ids}")
                 return
             if p.kind == "entry":
+                why = await self._addon(p, orders)
+                if why is not None:
+                    self._store.log_event("entry_refused", {"id": p.id, "why": why})
+                    await self._fail(p, "add-on not supported in v1")
+                    return
                 ids = await self._broker.place_entry(p)
             elif p.kind in _EXIT_KINDS:
+                sized = await self._exit_ready(p, orders)
+                if isinstance(sized, str):
+                    await self._fail(p, sized)
+                    return
+                p = sized
+                orders = await self._broker.open_orders()
                 stops = [o for o in orders if o.kind == "stop" and o.instrument == p.instrument
                          and is_agent_ref(o.order_ref)]
                 # The broker cancels these itself before sending the exit.
@@ -274,9 +308,51 @@ class Executor:
         # May already be filled (fill callback during the place await): then not applied.
         self._store.transition(p.id, {"executing"}, "working", note=f"orders {ids}")
 
+    async def _addon(self, p: Proposal, orders: list[OpenOrder]) -> str | None:
+        """Why entry ``p`` would be a second agent lot on its instrument, or None."""
+        held = self.agent_qty(p.instrument, await self._broker.positions())
+        if held:
+            return f"agent holds {held}"
+        for o in orders:
+            if (o.kind == "entry" and o.instrument == p.instrument
+                    and is_agent_ref(o.order_ref) and o.order_ref != p.order_ref):
+                return f"agent entry order {o.ib_order_id} is working"
+        for q in self._store.list_proposals({"approved", "executing"}):
+            if q.id != p.id and q.kind == "entry" and q.instrument == p.instrument:
+                return f"entry {q.id[:8]} is {q.state}"
+        return None
+
+    async def _exit_ready(self, p: Proposal, orders: list[OpenOrder]) -> Proposal | str:
+        """Before an exit: cancel any working agent entry on the instrument (end-of-day
+        path: waits for the cancel, resizes the stop to the final fill), then size the
+        exit to what the agent holds. Returns the (re-sized) proposal, or why not to send."""
+        inst = p.instrument
+
+        def working(os: list[OpenOrder]) -> list[OpenOrder]:
+            return [o for o in os if o.kind == "entry" and o.instrument == inst
+                    and is_agent_ref(o.order_ref)]
+
+        if working(orders):
+            async with self._cancel_lock:
+                await self._cancel_entries_locked(await self._broker.open_orders(), "EXIT",
+                                                  inst)
+            if working(await self._broker.open_orders()):
+                return f"working entry on {inst.symbol} could not be cancelled; exit not sent"
+        held = self.agent_qty(inst, await self._broker.positions())
+        if held == 0:
+            return f"no agent holding of {inst.symbol} to exit"
+        if p.side != ("SELL" if held > 0 else "BUY"):
+            return f"{p.side} does not reduce the agent holding of {held}"
+        if p.qty > abs(held):
+            self._store.log_event("exit_resized", {"id": p.id, "from": p.qty, "to": abs(held)})
+            p = p.model_copy(update={"qty": abs(held)})
+            self._store.save_proposal(p)
+        return p
+
     async def _recheck_stops(self, stops: list[OpenOrder]) -> None:
-        """After a failed exit the old stops may or may not be live: re-arm the gone ones;
-        a live one is no longer ours to cancel, so its later cancel raises the alarm."""
+        """After a failed exit the old stops may or may not be live: restore the cover if
+        some are gone; a live one is no longer ours to cancel, so its later cancel raises
+        the alarm."""
         if not stops:
             return
         try:
@@ -286,99 +362,203 @@ class Executor:
                                f"exit ({type(e).__name__}: {e}); check stops for "
                                f"{stops[0].instrument.symbol}")
             return
+        gone = [s for s in stops if s.ib_order_id not in live]
         for s in stops:
             if s.ib_order_id in live:
                 self._own_cancels.discard(s.ib_order_id)
-            else:
-                await self._rearm(s.order_ref, s.instrument, s.qty - s.filled, s.price,
-                                  why="stop gone after aborted exit")
+        if gone:
+            await self._cover(gone[0].instrument, "stop gone after aborted exit",
+                              price_hint=gone[0].price)
 
-    async def _rearm(self, entry_ref: str, inst: Instrument, qty_hint: float,
-                     price: float | None, why: str, top_up: bool = False,
-                     max_total: float | None = None) -> None:
-        """Re-arm the stop of ``entry_ref``, sized to the agent-held quantity not covered
-        by other agent stops (never the owner's manual holdings).
+    # -- the stop invariant ------------------------------------------------------------
 
-        ``top_up``: ``qty_hint`` is the coverage wanted for ``entry_ref`` in total. If
-        its stop exists but covers less, it is raised by the gap (still capped by the
-        agent-held quantity minus all agent cover); otherwise an existing stop means
-        there is nothing to do. ``max_total``: the stop of ``entry_ref`` never exceeds
-        that entry's size (a bracket child is never raised above its parent)."""
-        lock = self._rearm_locks.setdefault(entry_ref, asyncio.Lock())
+    async def _cover(self, inst: Instrument, why: str, *, shrink: bool = False,
+                     price_hint: float | None = None) -> None:
+        """Bring the agent stops on ``inst`` to the one-lot invariant (module docstring).
+        Raises cover when short; shrinks it only with ``shrink`` (reconcile), since a
+        portfolio lagging a fill must not strip protection. Never raises."""
+        lock = self._rearm_locks.setdefault(inst.model_dump_json(), asyncio.Lock())
         async with lock:
-            sym = inst.symbol
             try:
                 orders = await self._broker.open_orders()
-                own = [o for o in orders if o.kind == "stop" and o.order_ref == entry_ref]
-                if own and not top_up:
-                    return  # already protected (re-armed by a concurrent path)
-                held = _cap(self.agent_held(inst),
-                            _broker_held(inst, await self._broker.positions()))
-                side = "SELL" if held > 0 else "BUY"
-                live = {o.order_ref for o in orders if o.kind == "entry"}
-                covered = self._effective_cover(
-                    [o for o in orders if o.kind == "stop" and o.instrument == inst
-                     and o.side == side and is_agent_ref(o.order_ref)], live)
-                own_cover = sum(o.qty - o.filled for o in own)
-                qty = int(min(qty_hint - own_cover, abs(held) - covered))
-                if own and qty > 0:
-                    stop = own[0]
-                    new_total = int(stop.qty + qty)
-                    if max_total is not None:
-                        new_total = int(min(new_total, max_total))
-                    if new_total <= stop.qty:
-                        await self._notify(f"UNPROTECTED {sym} ({why}: {qty} uncovered): stop "
-                                           f"{stop.ib_order_id} is already at its entry's "
-                                           "size; check manually")
-                        return
-                    qty = int(new_total - stop.qty)
-                    await self._broker.modify_stop_qty(stop.ib_order_id, new_total)
-                    self._store.log_event("stop_resized", {
-                        "ref": entry_ref, "why": why, "order": stop.ib_order_id,
-                        "from": stop.qty, "to": new_total})
-                    await self._notify(f"UNPROTECTED {sym} ({why}: {qty} uncovered) → stop "
-                                       f"{stop.ib_order_id} resized to {new_total}")
-                    return
-                if own:
-                    return  # covered
-                if max_total is not None:
-                    qty = int(min(qty, max_total))
+                positions = await self._broker.positions()
             except Exception as e:
-                await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
-                                   f"{type(e).__name__}: {e}")
+                await self._notify(f"UNPROTECTED? {inst.symbol} stop check failed: could not "
+                                   f"read the account ({type(e).__name__}: {e})")
                 return
-            if qty <= 0:
-                self._store.log_event("stop_not_rearmed", {
-                    "ref": entry_ref, "why": why, "reason": "no agent holding to protect"})
-                return
-            if price is None:
-                await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
-                                   "no stop price known")
-                return
-            now = self._clock()
-            recent = [t for t in self._rearms.get(entry_ref, []) if now - t < REARM_WINDOW]
-            if len(recent) >= REARM_MAX:
-                self._store.log_event("stop_rearm_capped", {"ref": entry_ref, "why": why,
-                                                            "attempts": len(recent)})
-                await self._notify(f"UNPROTECTED {sym} — re-arm rejected, manual action "
-                                   f"required ({why}; {len(recent)} re-arm(s) already in the "
-                                   f"last {int(REARM_WINDOW.total_seconds() // 60)} min)")
-                return
-            self._rearms[entry_ref] = [*recent, now]
+            self._remember(orders)
             try:
-                new_id = await self._broker.place_stop(entry_ref, inst, qty, price)
+                await self._cover_locked(inst, why, orders, positions, shrink, price_hint)
             except Exception as e:
-                log.exception("re-arm of %s failed", entry_ref)
-                self._store.log_event("stop_rearm_failed", {
-                    "ref": entry_ref, "why": why, "error": f"{type(e).__name__}: {e}"})
-                await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
+                log.exception("stop check of %s failed", inst.symbol)
+                await self._notify(f"UNPROTECTED? {inst.symbol} stop check failed ({why}): "
                                    f"{type(e).__name__}: {e}")
+
+    async def _cover_locked(self, inst: Instrument, why: str, orders: list[OpenOrder],
+                            positions: list[Position], shrink: bool,
+                            price_hint: float | None) -> None:
+        sym = inst.symbol
+        raw = self.agent_held(inst)
+        signed = _cap(raw, _broker_held(inst, positions))
+        need = abs(signed)  # R
+        stops = [o for o in orders if o.kind == "stop" and o.instrument == inst
+                 and is_agent_ref(o.order_ref)]
+        cover = sum(o.qty - o.filled for o in stops)  # S (both sides, for the report)
+        lots = self._open_lots(inst, orders)
+
+        async def manual(reason: str) -> None:
+            self._store.log_event("stop_check_manual", {"symbol": sym, "why": why,
+                                                        "reason": reason, "held": need,
+                                                        "records": raw, "cover": cover})
+            await self._notify(f"UNPROTECTED/OVER-COVERED {sym} — check manually: {reason}; "
+                               f"agent holds {need} (records {raw}), agent stops cover "
+                               f"{cover:g} ({why})")
+
+        if len(lots) > 1:
+            if cover != need:
+                await manual(f"{len(lots)} agent lots")
+            return
+        lot = self._store.get_proposal(lots[0]) if lots else None
+        if lots and lot is None:
+            await manual(f"unknown agent entry {lots[0]}")
+            return
+        if signed:
+            side = "SELL" if signed > 0 else "BUY"
+        elif lot is not None:
+            side = "SELL" if lot.side == "BUY" else "BUY"
+        else:
+            sides = {o.side for o in stops}
+            if not sides:
                 return
-            self._stop_px[new_id] = price
-            self._store.log_event("stop_rearmed", {"ref": entry_ref, "why": why, "qty": qty,
-                                                   "price": price, "order": new_id})
-            await self._notify(f"UNPROTECTED {sym} ({why}) → re-armed stop "
-                               f"{qty} @ {price:g} (order {new_id})")
+            if len(sides) > 1:
+                await manual("agent stops on both sides")
+                return
+            side = sides.pop()
+        if any(o.side != side for o in stops):
+            await manual("agent stops on the opposite side")
+            return
+        entry = next((o for o in orders if lot is not None and o.kind == "entry"
+                      and o.order_ref == lot.order_ref), None)
+        unfilled = max(0.0, entry.qty - entry.filled) if entry is not None else 0.0
+        gap = stop_room(need, stops, inst, side)  # R - S
+        if gap > 0:
+            if lot is None:
+                await manual("no agent entry for the holding")
+                return
+            await self._raise_cover(lot, inst, stops, int(gap), entry, need, why, price_hint)
+        elif shrink and -gap > unfilled:
+            await self._shrink_cover(inst, lot, stops, -gap - unfilled, need, raw, entry,
+                                     manual)
+
+    async def _raise_cover(self, lot: Proposal, inst: Instrument, stops: list[OpenOrder],
+                           gap: int, entry: OpenOrder | None, need: int, why: str,
+                           price_hint: float | None) -> None:
+        """S < R: raise the lot's stops (a working entry's never above its size), then
+        place a stop for what is left."""
+        sym = inst.symbol
+        mine = sorted((o for o in stops if o.order_ref == lot.order_ref),
+                      key=lambda o: o.qty - o.filled, reverse=True)
+        for o in mine:
+            if gap <= 0:
+                break
+            new_total = o.qty + gap
+            if entry is not None:  # a working bracket child is tied to its parent's size
+                new_total = min(new_total, float(lot.qty))
+            if new_total <= o.qty:
+                continue
+            await self._broker.modify_stop_qty(o.ib_order_id, int(new_total))
+            self._store.log_event("stop_resized", {"ref": lot.order_ref, "why": why,
+                                                   "order": o.ib_order_id, "from": o.qty,
+                                                   "to": int(new_total)})
+            await self._notify(f"UNPROTECTED {sym} ({why}: {gap} uncovered) → stop "
+                               f"{o.ib_order_id} resized to {int(new_total)}")
+            gap -= int(new_total - o.qty)
+        if gap <= 0:
+            return
+        live_px = next((o.price for o in stops if o.price is not None), None)
+        price = live_px if live_px is not None else (price_hint if price_hint is not None
+                                                     else lot.stop_price)
+        await self._place(lot, inst, gap, price, need, "stop2" if mine else "stop", why)
+
+    async def _place(self, lot: Proposal, inst: Instrument, qty: int, price: float | None,
+                     need: int, role: StopRole, why: str) -> None:
+        sym, ref = inst.symbol, lot.order_ref
+        if price is None:
+            await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
+                               "no stop price known")
+            return
+        now = self._clock()
+        recent = [t for t in self._rearms.get(ref, []) if now - t < REARM_WINDOW]
+        if len(recent) >= REARM_MAX:
+            self._store.log_event("stop_rearm_capped", {"ref": ref, "why": why,
+                                                        "attempts": len(recent)})
+            await self._notify(f"UNPROTECTED {sym} — re-arm rejected, manual action "
+                               f"required ({why}; {len(recent)} re-arm(s) already in the "
+                               f"last {int(REARM_WINDOW.total_seconds() // 60)} min)")
+            return
+        self._rearms[ref] = [*recent, now]
+        try:
+            new_id = await self._broker.place_stop(ref, inst, qty, price, agent_qty=need,
+                                                   role=role)
+        except Exception as e:
+            log.exception("re-arm of %s failed", ref)
+            self._store.log_event("stop_rearm_failed", {
+                "ref": ref, "why": why, "error": f"{type(e).__name__}: {e}"})
+            await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
+                               f"{type(e).__name__}: {e}")
+            return
+        self._stop_px[new_id] = price
+        self._store.log_event("stop_rearmed", {"ref": ref, "why": why, "qty": qty,
+                                               "price": price, "order": new_id, "role": role})
+        await self._notify(f"UNPROTECTED {sym} ({why}) → re-armed stop "
+                           f"{qty} @ {price:g} (order {new_id})")
+
+    async def _shrink_cover(self, inst: Instrument, lot: Proposal | None,
+                            stops: list[OpenOrder], excess: float, need: int, raw: int,
+                            entry: OpenOrder | None,
+                            manual: Callable[[str], Awaitable[None]]) -> None:
+        """S above what the lot can need: shrink, largest first. A stop is cancelled only
+        when R is 0 and the agent's records hold nothing; a working entry's stop is never
+        cancelled nor shrunk below that entry's fill."""
+        sym = inst.symbol
+        if need == 0 and raw != 0:  # records say held, IB shows none: maybe not synced
+            await manual("IB confirms no agent holding")
+            return
+        child_ref = lot.order_ref if lot is not None and entry is not None else None
+        entry_filled = (max(entry.filled, self._filled(lot.id, "entry"))
+                        if child_ref and lot is not None and entry is not None else 0.0)
+        for o in sorted(stops, key=lambda o: o.qty - o.filled, reverse=True):
+            if excess <= 0:
+                break
+            rem = o.qty - o.filled
+            floor = 0.0 if need == 0 else 1.0
+            if o.order_ref == child_ref:
+                floor = max(1.0, entry_filled - o.filled)
+            cut = min(excess, rem - floor)
+            if cut <= 0:
+                continue
+            cancel = cut >= rem
+            try:
+                if cancel:
+                    await self._broker.cancel(o.ib_order_id)
+                    self._own_cancels.add(o.ib_order_id)  # only once the cancel went out
+                    done = f"cancelled ({rem:g} not needed)"
+                else:
+                    await self._broker.modify_stop_qty(o.ib_order_id, int(o.qty - cut))
+                    done = f"resized {o.qty:g} → {int(o.qty - cut)}"
+            except Exception as e:
+                await self._notify(f"OVER-PROTECTED {sym}: could not shrink stop "
+                                   f"{o.ib_order_id} ({type(e).__name__}: {e}); check manually")
+                return
+            excess -= cut
+            self._store.log_event("stop_resized", {
+                "ref": o.order_ref, "order": o.ib_order_id, "from": o.qty,
+                "to": 0 if cancel else int(o.qty - cut), "cancelled": cancel,
+                "why": "over agent holding at reconcile"})
+            await self._notify(f"OVER-PROTECTED {sym}: stop {o.ib_order_id} {done}; "
+                               f"agent holds {need}")
+        if excess > 0:
+            await manual(f"{excess:g} more covered than held, cannot shrink further")
 
     # -- broker callbacks --------------------------------------------------------------
 
@@ -419,110 +599,21 @@ class Executor:
             await self._check_entry_stop(p)
 
     async def _check_entry_stop(self, p: Proposal) -> None:
-        """The entry's stop must cover everything filled on it (capped at what the agent
-        holds): re-arm it if gone, raise it if short (e.g. re-armed after a first partial
-        fill, then more filled)."""
-        await self._rearm(p.order_ref, p.instrument, self._net_entry(p.id),
-                          p.stop_price, why="entry fill not covered by a live stop",
-                          top_up=True, max_total=p.qty)
+        """The holding must be covered after an entry fill: raise or re-arm if short."""
+        await self._cover(p.instrument, "entry fill not covered by a live stop",
+                          price_hint=p.stop_price)
 
     async def verify_stops(self) -> None:
-        """Every agent STK/FUT holding has live agent stops covering it; an uncovered one
-        is re-armed on its latest filled entry without a stop (startup/reconnect check:
-        the in-memory record of our own cancels is lost on restart, so this runs before
-        stop-status handling is enabled)."""
-        try:
-            orders = await self._broker.open_orders()
-            positions = await self._broker.positions()
-        except Exception as e:
-            await self._notify(f"UNPROTECTED? stop check failed: could not read the account "
-                               f"({type(e).__name__}: {e})")
-            return
-        self._remember(orders)
-        by_inst: dict[Instrument, list[Proposal]] = {}
+        """Every agent STK/FUT instrument meets the stop invariant, shrinking included
+        (startup/reconnect check: the in-memory record of our own cancels is lost on
+        restart, so this runs before stop-status handling is enabled)."""
+        insts: list[Instrument] = []
         for p in self._store.list_proposals():
             if (p.kind == "entry" and p.instrument.kind in _BRACKET_KINDS
-                    and p.stop_price is not None):
-                by_inst.setdefault(p.instrument, []).append(p)
-        live_entries = {o.order_ref for o in orders if o.kind == "entry"}
-        for inst, entries in by_inst.items():
-            signed = self.agent_qty(inst, positions)
-            held = abs(signed)
-            if signed:  # stops sell a long, buy back a short
-                side = "SELL" if signed > 0 else "BUY"
-            else:
-                side = "BUY" if entries[-1].side == "SELL" else "SELL"
-            stops = [o for o in orders if o.kind == "stop" and o.instrument == inst
-                     and o.side == side and is_agent_ref(o.order_ref)]
-            covered = self._effective_cover(stops, live_entries)
-            if held and covered < held:
-                holding = [p for p in entries if self._net_entry(p.id) > 0]
-                refs = {o.order_ref for o in stops}
-                # A settled entry's stop may be topped up; a working entry only gets a
-                # stop if it has none (its bracket child is never raised).
-                cands = ([p for p in holding if p.order_ref not in live_entries]
-                         or [p for p in holding if p.order_ref not in refs])
-                if not cands:
-                    await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {held} "
-                                       f"but its stops cover {covered:g}; check manually")
-                    continue
-                p = cands[-1]
-                own = sum(o.qty - o.filled for o in stops if o.order_ref == p.order_ref)
-                await self._rearm(p.order_ref, inst, own + held - covered, p.stop_price,
-                                  why="no live stop at reconcile", top_up=True,
-                                  max_total=p.qty)
-                continue
-            await self._trim_over_cover(inst, held, stops, live_entries, entries)
-
-    async def _trim_over_cover(self, inst: Instrument, held: int, stops: list[OpenOrder],
-                               live_entries: set[str], entries: list[Proposal]) -> None:
-        """Settled agent stops (their entry no longer working) covering more than the
-        settled holding (e.g. a partly filled entry whose DAY order expired while the
-        agent was down, its bracket stop still at the full size) could oversell into
-        manual shares or go short: shrink them, newest first, cancelling one only if
-        nothing is left for it, as at end of day. Working entries' brackets are left
-        alone: they protect what those entries still hold. With no agent holding
-        confirmed by IB at all, nothing is touched (the portfolio may not be synced):
-        the owner is asked to check."""
-        settled = [o for o in stops if o.order_ref not in live_entries]
-        settled_cover = sum(o.qty - o.filled for o in settled)
-        # What working entries still hold is theirs to protect; the rest is the settled
-        # stops' job.
-        working_net = sum(self._net_entry(p.id) for p in entries
-                          if p.order_ref in live_entries)
-        target = max(0.0, held - working_net)
-        excess = settled_cover - target
-        if excess <= 0:
-            return
-        if held == 0:
-            await self._notify(f"Agent stops on {inst.symbol} cover {settled_cover:g} but IB "
-                               "confirms no agent holding; left as is, check manually")
-            return
-        for o in reversed(settled):
-            if excess <= 0:
-                break
-            rem = o.qty - o.filled
-            try:
-                if excess >= rem:
-                    self._own_cancels.add(o.ib_order_id)
-                    await self._broker.cancel(o.ib_order_id)
-                    done = f"cancelled ({rem:g} not needed)"
-                    cut = rem
-                else:
-                    cut = excess
-                    await self._broker.modify_stop_qty(o.ib_order_id, int(o.qty - cut))
-                    done = f"resized {o.qty:g} → {int(o.qty - cut)}"
-            except Exception as e:
-                await self._notify(f"OVER-PROTECTED {inst.symbol}: could not shrink stop "
-                                   f"{o.ib_order_id} ({type(e).__name__}: {e}); check manually")
-                return
-            excess -= cut
-            self._store.log_event("stop_resized", {"ref": o.order_ref, "order": o.ib_order_id,
-                                                   "from": o.qty, "to": o.qty - cut,
-                                                   "why": "over agent holding at reconcile"})
-            await self._notify(f"OVER-PROTECTED {inst.symbol}: stop {o.ib_order_id} {done}; "
-                               f"agent holds {held}, of which {working_net:g} under working "
-                               "entries' own stops")
+                    and p.stop_price is not None and p.instrument not in insts):
+                insts.append(p.instrument)
+        for inst in insts:
+            await self._cover(inst, "no live stop at reconcile", shrink=True)
 
     async def on_order_status(self, u: OrderUpdate) -> None:
         if u.kind != "stop" or u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):
@@ -536,10 +627,9 @@ class Executor:
             await self._notify(f"UNPROTECTED? agent stop {u.ib_order_id} ({u.order_ref}) "
                                f"{u.status}, but its entry proposal is unknown")
             return
-        hint = u.remaining if u.remaining > 0 else entry.qty
         price = self._stop_px.get(u.ib_order_id, entry.stop_price)
-        await self._rearm(u.order_ref, entry.instrument, hint, price,
-                          why=f"stop {u.ib_order_id} {u.status}")
+        await self._cover(entry.instrument, f"stop {u.ib_order_id} {u.status}",
+                          price_hint=price)
 
     # -- end of day --------------------------------------------------------------------
 
@@ -576,11 +666,12 @@ class Executor:
             orders = await self._broker.open_orders()
             return await self._cancel_entries_locked(orders, label)
 
-    async def _cancel_entries_locked(self, orders: list[OpenOrder], label: str) -> int:
+    async def _cancel_entries_locked(self, orders: list[OpenOrder], label: str,
+                                     inst: Instrument | None = None) -> int:
         self._remember(orders)
         n = 0
         for p in self._store.list_proposals({"working"}):
-            if p.kind != "entry":
+            if p.kind != "entry" or (inst is not None and p.instrument != inst):
                 continue
             mine = [o for o in orders if o.order_ref == p.order_ref]
             entry = next((o for o in mine if o.kind == "entry"), None)
@@ -644,11 +735,11 @@ class Executor:
                     raise LookupError(f"stop {stop.ib_order_id} gone")
                 await self._broker.modify_stop_qty(stop.ib_order_id, final)
             except LookupError:
-                await self._rearm(p.order_ref, p.instrument, final, price,
-                                  why=f"{tag}: stop gone after partial fill")
+                await self._cover(p.instrument, f"{tag}: stop gone after partial fill",
+                                  price_hint=price)
         elif protected:
-            await self._rearm(p.order_ref, p.instrument, final, p.stop_price,
-                              why=f"{tag}: no stop after partial fill")
+            await self._cover(p.instrument, f"{tag}: no stop after partial fill",
+                              price_hint=p.stop_price)
         if self._store.transition(p.id, {"working"}, "cancelled",
                                   note=f"partial {final}/{p.qty}"):
             text = (f"{label}: cancelled the rest of {p.side} {p.qty} {sym} ({p.id[:8]}); "
