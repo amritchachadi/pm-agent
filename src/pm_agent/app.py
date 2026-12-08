@@ -25,7 +25,12 @@ Reconcile (IB is the source of truth):
 4. Every agent STK/FUT holding must have live agent stops (re-armed if not).
 Only then are order-status callbacks handed to the executor (buffered until then): the
 executor's memory of its own stop cancels is lost on restart, and a stale cancel report
-must not trigger a re-arm before the stop check has run.
+must not trigger a re-arm before the stop check has run. A reconcile that fails leaves
+them buffered; the next successful one replays them after its own stop check.
+
+An approved entry is sent only once IB is connected and reconciled, and only if no halt
+(owner or drawdown, re-checked at that moment) was set while it waited. A loop iteration
+that raises outside a job is logged and notified; the loop goes on.
 
 Halt: the store flag ``halt`` ("owner" from /halt, "drawdown" when the drawdown halt
 trips). While set, approvals refuse entries and the proposals job is skipped. The
@@ -44,7 +49,14 @@ from pathlib import Path
 from typing import Any
 
 from pm_agent.approval.lifecycle import Approvals
-from pm_agent.broker.base import AccountSafetyError, Broker, BrokerModeError, OrderUpdate, is_agent_ref
+from pm_agent.broker.base import (
+    AccountSafetyError,
+    Broker,
+    BrokerModeError,
+    FillEvent,
+    OrderUpdate,
+    is_agent_ref,
+)
 from pm_agent.config import Settings, load_settings
 from pm_agent.cycle import PMCycle
 from pm_agent.execution.executor import Executor
@@ -66,7 +78,8 @@ BACKOFF_CAP_S = 60.0
 OUTAGE_ALERT = timedelta(minutes=5)
 LATE_PROPOSALS = timedelta(minutes=30)  # proposals missed by more than this are skipped
 DRAIN_TIMEOUT_S = 30.0
-APPROVED_WAIT_S = 60.0  # an approval waits this long for IB to be connected and reconciled
+APPROVED_WAIT_S = 60.0
+HALT_SEND_WAIT_S = 15.0  # /halt waits this long for an entry being sent to be placed  # an approval waits this long for IB to be connected and reconciled
 _OPEN_STATES = {"pending", "approved", "executing", "working"}
 
 Commands = dict[str, Callable[[], Awaitable[str]]]
@@ -187,6 +200,7 @@ class App:
         self._status_buffer: list[OrderUpdate] = []
         self._reconciled_once = False
         self._inflight: set[str] = set()  # approved proposals being executed
+        self._sending: set[str] = set()  # of those, the ones inside executor.execute
         self._queue: list[tuple[datetime, str]] = []
         self._day = None
         self.account = ""
@@ -227,7 +241,7 @@ class App:
                              self.approvals, self.executor, self.clock,
                              notifier=self.notifier, cfg_dir=self.cfg_dir, **extra)
         self.notifier.attach(self.approvals)
-        self.broker.on_fill(self.executor.on_fill)
+        self.broker.on_fill(self._on_fill)
         self.broker.on_order_status(self._on_order_status)
         self.broker.on_disconnect(self._on_disconnect)
         # Looked up at call time, so tests can swap cycle/executor methods.
@@ -261,9 +275,39 @@ class App:
                         await self._notify(f"Proposal {proposal_id[:8]} approved but IB is "
                                            "unavailable; nothing was sent.")
                     return
-            await self.executor.execute(proposal_id)
+            if not await self._entry_allowed(proposal_id):
+                return
+            self._sending.add(proposal_id)
+            try:
+                await self.executor.execute(proposal_id)
+            finally:
+                self._sending.discard(proposal_id)
         finally:
             self._inflight.discard(proposal_id)
+
+    async def _entry_allowed(self, proposal_id: str) -> bool:
+        """Last gate before an approved entry is sent: a /halt or a drawdown halt that
+        landed while the approval waited means it is not sent (approved → failed)."""
+        p = self.store.get_proposal(proposal_id)
+        if p is None or p.kind != "entry":
+            return True
+        try:
+            await self.check_drawdown()
+        except Exception:
+            log.exception("pre-send drawdown check failed for %s", proposal_id)
+        halt = self.store.get_flag(HALT)
+        if halt is None:
+            return True
+        if self.store.transition(proposal_id, {"approved"}, "failed",
+                                 note=f"halted before send ({halt})"):
+            await self._notify(f"Proposal {proposal_id[:8]} ({p.instrument.symbol}) not sent: "
+                               f"trading halted ({halt}) after it was approved.")
+        return False
+
+    async def _on_fill(self, ev: FillEvent) -> None:
+        # Before reconcile the stop check would run on un-backfilled quantities; the
+        # reconcile's verify_stops covers those fills instead.
+        await self.executor.on_fill(ev, check_stop=self._ready.is_set())
 
     async def _on_order_status(self, u: OrderUpdate) -> None:
         if not self._status_ready:
@@ -364,16 +408,16 @@ class App:
         """IB is the truth: backfill fills, recover stuck proposals, report unknown
         orders, verify stops; then enable stop-status handling (see module doc)."""
         self._status_ready = False
-        try:
-            await self._backfill()
-            orders = await self.broker.open_orders()
-            await self._recover_proposals(orders, startup=not self._reconciled_once)
-            await self._report_orders(orders)
-            await self.executor.verify_stops()
-            await self._report_positions()
-            self._reconciled_once = True
-        finally:
-            await self._open_status_gate()
+        # No try/finally: if any step fails, statuses stay buffered (the gate stays shut)
+        # until a later reconcile succeeds, whose stop check supersedes them.
+        await self._backfill()
+        orders = await self.broker.open_orders()
+        await self._recover_proposals(orders, startup=not self._reconciled_once)
+        await self._report_orders(orders)
+        await self.executor.verify_stops()
+        await self._report_positions()
+        self._reconciled_once = True
+        await self._open_status_gate()
 
     async def _backfill(self) -> None:
         before = len(self.store.list_events("fill"))
@@ -480,6 +524,12 @@ class App:
     async def cmd_halt(self) -> str:
         if self.store.get_flag(HALT) is None:
             self.store.set_flag(HALT, "owner")
+        # Approvals not yet sent now fail at the halt gate; one already being sent may
+        # place its entry any moment: give it a few seconds so it is cancelled below.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HALT_SEND_WAIT_S
+        while self._sending and loop.time() < deadline:
+            await asyncio.sleep(0.05)
         try:
             n = await self.executor.cancel_working_entries("HALT")
         except Exception as e:
@@ -624,40 +674,54 @@ class App:
         try:
             await self.start()
             await self._loop()
+        except Exception as e:
+            log.exception("pm-agent stopped by an error")
+            if self._built:
+                await self._notify(f"pm-agent STOPPED by an error: {type(e).__name__}: {e}")
+            raise
         finally:
             await self.shutdown()
 
     async def _loop(self) -> None:
-        next_expire = self.clock()
+        self._next_expire = self.clock()
         while not self._stopping:
-            if self._fatal:
-                await self._sleep(TICK_S)  # jobs stay stopped; commands still answer
+            try:
+                await self._step()
+            except Exception as e:  # never let the service die silently
+                log.exception("loop iteration failed")
+                await self._notify(f"pm-agent loop error: {type(e).__name__}: {e}; "
+                                   "continuing.")
+                await self._sleep(TICK_S)
+
+    async def _step(self) -> None:
+        if self._fatal:
+            await self._sleep(TICK_S)  # jobs stay stopped; commands still answer
+            return
+        if not self._connected:
+            await self._recover()  # reconcile happens before any job runs again
+            return
+        now = self.clock()
+        if now.astimezone(NY).date() != self._day:
+            self._plan_day(now)
+        if now >= self._next_expire:
+            await self._guard("expire_due", self.approvals.expire_due)
+            self._next_expire = now + timedelta(seconds=TICK_S)
+        while (self._queue and self._queue[0][0] <= self.clock() and self._connected
+               and not self._stopping and not self._fatal):
+            t, name = self._queue.pop(0)
+            late = self.clock() - t
+            if name == "proposals" and late > LATE_PROPOSALS:
+                log.warning("proposals job skipped: %s late", late)
+                await self._notify(f"Proposals skipped: {_fmt_span(late)} late "
+                                   "(IB outage); no stale entries.")
                 continue
-            if not self._connected:
-                await self._recover()  # reconcile happens before any job runs again
-                continue
-            now = self.clock()
-            if now.astimezone(NY).date() != self._day:
-                self._plan_day(now)
-            if now >= next_expire:
-                await self._guard("expire_due", self.approvals.expire_due)
-                next_expire = now + timedelta(seconds=TICK_S)
-            while (self._queue and self._queue[0][0] <= self.clock() and self._connected
-                   and not self._stopping and not self._fatal):
-                t, name = self._queue.pop(0)
-                late = self.clock() - t
-                if name == "proposals" and late > LATE_PROPOSALS:
-                    log.warning("proposals job skipped: %s late", late)
-                    await self._notify(f"Proposals skipped: {_fmt_span(late)} late "
-                                       "(IB outage); no stale entries.")
-                    continue
-                log.info("job %s (due %s)", name, t.astimezone(NY).strftime("%H:%M"))
-                await self._guard(name, self.jobs[name])
-            if self._stopping:
-                break
-            wake = min([next_expire] + ([self._queue[0][0]] if self._queue else []))
-            delay = (wake - self.clock()).total_seconds()
-            await self._sleep(min(max(delay, 1.0), TICK_S))
+            log.info("job %s (due %s)", name, t.astimezone(NY).strftime("%H:%M"))
+            await self._guard(name, self.jobs[name])
+        if self._stopping:
+            return
+        wake = min([self._next_expire] + ([self._queue[0][0]] if self._queue else []))
+        delay = (wake - self.clock()).total_seconds()
+        await self._sleep(min(max(delay, 1.0), TICK_S))
 
     async def shutdown(self) -> None:
         """Drain approved executions (30 s), stop Telegram, disconnect from IB."""

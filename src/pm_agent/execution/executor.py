@@ -141,6 +141,7 @@ class Executor:
         self._stop_px: dict[int, float] = {}  # last seen price of agent stops
         self._rearm_locks: dict[str, asyncio.Lock] = {}
         self._rearms: dict[str, list[datetime]] = {}  # entry ref -> re-arm attempt times
+        self._cancel_lock = asyncio.Lock()  # eod_cancel and /halt never overlap
 
     # -- helpers -----------------------------------------------------------------------
 
@@ -274,15 +275,21 @@ class Executor:
                                   why="stop gone after aborted exit")
 
     async def _rearm(self, entry_ref: str, inst: Instrument, qty_hint: float,
-                     price: float | None, why: str) -> None:
+                     price: float | None, why: str, top_up: bool = False) -> None:
         """Re-arm the stop of ``entry_ref``, sized to the agent-held quantity not covered
-        by other agent stops (never the owner's manual holdings)."""
+        by other agent stops (never the owner's manual holdings).
+
+        ``top_up``: ``qty_hint`` is the coverage wanted for ``entry_ref`` in total. If
+        its stop exists but covers less, it is raised by the gap (still capped by the
+        agent-held quantity minus all agent cover); otherwise an existing stop means
+        there is nothing to do."""
         lock = self._rearm_locks.setdefault(entry_ref, asyncio.Lock())
         async with lock:
             sym = inst.symbol
             try:
                 orders = await self._broker.open_orders()
-                if any(o.kind == "stop" and o.order_ref == entry_ref for o in orders):
+                own = [o for o in orders if o.kind == "stop" and o.order_ref == entry_ref]
+                if own and not top_up:
                     return  # already protected (re-armed by a concurrent path)
                 held = _cap(self.agent_held(inst),
                             _broker_held(inst, await self._broker.positions()))
@@ -290,7 +297,20 @@ class Executor:
                 covered = sum(o.qty - o.filled for o in orders
                               if o.kind == "stop" and o.instrument == inst and o.side == side
                               and is_agent_ref(o.order_ref))
-                qty = int(min(qty_hint, abs(held) - covered))
+                own_cover = sum(o.qty - o.filled for o in own)
+                qty = int(min(qty_hint - own_cover, abs(held) - covered))
+                if own and qty > 0:
+                    stop = own[0]
+                    new_total = int(stop.qty + qty)
+                    await self._broker.modify_stop_qty(stop.ib_order_id, new_total)
+                    self._store.log_event("stop_resized", {
+                        "ref": entry_ref, "why": why, "order": stop.ib_order_id,
+                        "from": stop.qty, "to": new_total})
+                    await self._notify(f"UNPROTECTED {sym} ({why}: {qty} uncovered) → stop "
+                                       f"{stop.ib_order_id} resized to {new_total}")
+                    return
+                if own:
+                    return  # covered
             except Exception as e:
                 await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
                                    f"{type(e).__name__}: {e}")
@@ -367,17 +387,12 @@ class Executor:
             await self._check_entry_stop(p)
 
     async def _check_entry_stop(self, p: Proposal) -> None:
-        try:
-            orders = await self._broker.open_orders()
-        except Exception as e:
-            await self._notify(f"UNPROTECTED? could not verify the stop of {p.instrument.symbol} "
-                               f"after an entry fill ({type(e).__name__}: {e})")
-            return
-        self._remember(orders)
-        if any(o.kind == "stop" and o.order_ref == p.order_ref for o in orders):
-            return
+        """The entry's stop must cover everything filled on it (capped at what the agent
+        holds): re-arm it if gone, raise it if short (e.g. re-armed after a first partial
+        fill, then more filled)."""
         await self._rearm(p.order_ref, p.instrument, self._filled(p.id, "entry"),
-                          p.stop_price, why="entry filled without a live stop")
+                          p.stop_price, why="entry fill not covered by a live stop",
+                          top_up=True)
 
     async def verify_stops(self) -> None:
         """Every agent STK/FUT holding has live agent stops covering it; an uncovered one
@@ -397,26 +412,64 @@ class Executor:
             if (p.kind == "entry" and p.instrument.kind in _BRACKET_KINDS
                     and p.stop_price is not None):
                 by_inst.setdefault(p.instrument, []).append(p)
+        live_entries = {o.order_ref for o in orders if o.kind == "entry"}
         for inst, entries in by_inst.items():
-            held = self.agent_qty(inst, positions)
-            if held == 0:
-                continue
-            side = "SELL" if held > 0 else "BUY"
+            held = abs(self.agent_qty(inst, positions))
+            side = "BUY" if entries[-1].side == "SELL" else "SELL"  # stops close the entry
             stops = [o for o in orders if o.kind == "stop" and o.instrument == inst
                      and o.side == side and is_agent_ref(o.order_ref)]
             covered = sum(o.qty - o.filled for o in stops)
-            if covered >= abs(held):
+            if held and covered < held:
+                cands = [p for p in entries if self._filled(p.id, "entry") > 0]
+                if not cands:
+                    await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {held} "
+                                       f"but its stops cover {covered:g}; check manually")
+                    continue
+                p = cands[-1]
+                own = sum(o.qty - o.filled for o in stops if o.order_ref == p.order_ref)
+                await self._rearm(p.order_ref, inst, own + held - covered, p.stop_price,
+                                  why="no live stop at reconcile", top_up=True)
                 continue
-            refs = {o.order_ref for o in stops}
-            cands = [p for p in entries
-                     if self._filled(p.id, "entry") > 0 and p.order_ref not in refs]
-            if not cands:
-                await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {abs(held)} "
-                                   f"but its stops cover {covered:g}; check manually")
+            await self._trim_over_cover(inst, held, stops, live_entries)
+
+    async def _trim_over_cover(self, inst: Instrument, held: int, stops: list[OpenOrder],
+                               live_entries: set[str]) -> None:
+        """Agent stops covering more than the agent holds (e.g. a partly filled entry whose
+        DAY order expired while the agent was down, its bracket stop still at the full
+        size) could oversell into manual shares or go short: shrink them to the held
+        quantity, as at end of day. Stops of entries still working are left alone (their
+        bracket covers the rest of the entry as it fills). Never cancels here: with
+        nothing confirmed held, the owner is asked to check."""
+        settled = [o for o in stops if o.order_ref not in live_entries]
+        working_cover = sum(o.qty - o.filled for o in stops if o.order_ref in live_entries)
+        target = max(0.0, held - working_cover)
+        excess = sum(o.qty - o.filled for o in settled) - target
+        if excess <= 0:
+            return
+        if target == 0:
+            await self._notify(f"Agent stops on {inst.symbol} cover "
+                               f"{sum(o.qty - o.filled for o in settled):g} but IB confirms "
+                               "no agent holding; left as is, check manually")
+            return
+        for o in reversed(settled):
+            if excess <= 0:
+                break
+            cut = min(excess, o.qty - o.filled - 1)  # keep it positive: never cancel here
+            if cut <= 0:
                 continue
-            p = cands[-1]
-            await self._rearm(p.order_ref, inst, abs(held) - covered, p.stop_price,
-                              why="no live stop at reconcile")
+            new_total = int(o.qty - cut)
+            try:
+                await self._broker.modify_stop_qty(o.ib_order_id, new_total)
+            except Exception as e:
+                await self._notify(f"OVER-PROTECTED {inst.symbol}: could not shrink stop "
+                                   f"{o.ib_order_id} ({type(e).__name__}: {e}); check manually")
+                return
+            excess -= cut
+            self._store.log_event("stop_resized", {"ref": o.order_ref, "order": o.ib_order_id,
+                                                   "from": o.qty, "to": new_total,
+                                                   "why": "over agent holding at reconcile"})
+            await self._notify(f"OVER-PROTECTED {inst.symbol}: stop {o.ib_order_id} resized "
+                               f"{o.qty:g} → {new_total} to the agent holding of {held}")
 
     async def on_order_status(self, u: OrderUpdate) -> None:
         if u.kind != "stop" or u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):
@@ -442,12 +495,11 @@ class Executor:
         its stop, resized to the final filled quantity (re-armed if it is gone). Also
         reconciles working exits whose DAY order is gone."""
         try:
-            orders = await self._broker.open_orders()
+            await self._cancel_entries("EOD")
         except Exception as e:
             await self._notify(f"EOD cancel failed: could not read open orders "
                                f"({type(e).__name__}: {e})")
             return
-        await self._cancel_entries(orders, "EOD")
         # Fresh read: the entry cancels above can take seconds, and an exit placed
         # meanwhile must not be mistaken for an expired one.
         try:
@@ -462,10 +514,16 @@ class Executor:
         """Cancel every working entry order now (owner ``/halt``) with the end-of-day
         logic: a partly filled entry keeps its stop, resized to the filled quantity.
         Stops of held positions and exits are untouched. Returns the entries handled."""
-        orders = await self._broker.open_orders()
-        return await self._cancel_entries(orders, label)
+        return await self._cancel_entries(label)
 
-    async def _cancel_entries(self, orders: list[OpenOrder], label: str) -> int:
+    async def _cancel_entries(self, label: str) -> int:
+        """Raises only if the open orders cannot be read."""
+        async with self._cancel_lock:
+            # Read inside the lock: a concurrent sweep may have cancelled some already.
+            orders = await self._broker.open_orders()
+            return await self._cancel_entries_locked(orders, label)
+
+    async def _cancel_entries_locked(self, orders: list[OpenOrder], label: str) -> int:
         self._remember(orders)
         n = 0
         for p in self._store.list_proposals({"working"}):

@@ -561,3 +561,134 @@ async def test_disconnect_during_reconcile_reconnects_again(tmp_path):
     await app.start()
     assert fb.connects == 2
     assert fb.is_connected() and app._connected
+
+
+# --- Task 12 fix round 1 ------------------------------------------------------------------
+
+async def test_failed_reconcile_keeps_status_gate_shut(tmp_path):
+    """I1: a reconcile that fails mid-way must not hand stop statuses to the executor."""
+    from pm_agent.broker.base import OrderUpdate
+
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    fb = FlakyBroker()
+    app = make_app(tmp_path, clock, fb)
+    await fb.connect()
+    seen: list = []
+
+    async def spy(u):
+        seen.append(u)
+
+    app.executor.on_order_status = spy  # type: ignore[method-assign]
+
+    async def broken_backfill():
+        raise RuntimeError("executions unavailable")
+
+    app._backfill = broken_backfill  # type: ignore[method-assign]
+    up = OrderUpdate(order_ref="pm-x", ib_order_id=9, status="Cancelled", filled=0,
+                     remaining=5, avg_fill_price=0, kind="stop")
+    for cb in fb._status_cbs:
+        await cb(up)  # stale report arriving as we reconcile
+    with pytest.raises(RuntimeError):
+        await app.reconcile()
+    for cb in fb._status_cbs:
+        await cb(up)  # and a live one after the failure
+    assert seen == []
+    assert not app._status_ready
+    assert fb.placed_stops == []
+
+
+async def test_halt_while_approval_waits_blocks_the_send(tmp_path):
+    """I4: approved during an outage, /halt, then IB is back: nothing is sent."""
+    import asyncio
+
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    app = make_app(tmp_path, clock)
+    await app.start()
+    app._ready.clear()  # IB outage: the approval waits for reconcile
+    p = entry(state="approved")
+    app.store.save_proposal(p)
+    task = asyncio.create_task(app._on_approved(p.id))
+    await asyncio.sleep(0)
+    await app.fake_notes.commands["halt"]()
+    app._ready.set()
+    await task
+    assert app.fake_broker.placed_entries == []
+    assert state(app, p) == "failed"
+    tr = [e for e in app.store.list_events("transition") if e["id"] == p.id]
+    assert tr[-1]["note"] == "halted before send (owner)"
+    assert "not sent" in app.fake_notes.joined()
+
+
+async def test_drawdown_at_send_blocks_approved_entry(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    fb = FlakyBroker(nav=8_000.0)
+    app = make_app(tmp_path, clock, fb)
+    app.store.record_nav(date(2026, 12, 1), 10_000.0)
+    await app.start()
+    p = entry(state="approved")
+    app.store.save_proposal(p)
+    await app._on_approved(p.id)
+    assert fb.placed_entries == [] and state(app, p) == "failed"
+    assert app.store.get_flag("halt") == "drawdown"
+
+
+async def test_loop_error_is_notified_and_loop_continues(tmp_path):
+    """I5: an exception outside a job (here planning the next day) is reported and the
+    loop goes on to run the next job."""
+    clock = FakeClock(ny(2026, 12, 8, 16, 0))
+    app = make_app(tmp_path, clock)
+    ran: list = []
+    record_jobs(app, ran)
+    real_plan = app._plan_day
+    calls = {"n": 0}
+
+    def flaky_plan(now):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the day roll at midnight
+            raise ValueError("calendar out of bounds")
+        real_plan(now)
+
+    app._plan_day = flaky_plan  # type: ignore[method-assign]
+    clock.until = ny(2026, 12, 9, 8, 31)
+    await app.run()
+    assert "pm-agent loop error: ValueError" in app.fake_notes.joined()
+    assert [n for n, _ in ran] == ["journal", "morning"]
+
+
+async def test_run_error_is_logged_and_notified(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 11, 0))
+    app = make_app(tmp_path, clock)
+
+    async def broken_start():
+        raise RuntimeError("telegram unreachable")
+
+    app.fake_notes.start = broken_start  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await app.run()
+    assert "STOPPED by an error: RuntimeError" in app.fake_notes.joined()
+    assert app.fake_notes.events == ["stop"]  # shutdown still ran
+
+
+def test_calendar_covers_far_future_dates():
+    from pm_agent.config import Schedule
+    from pm_agent.scheduler import todays_jobs
+
+    assert todays_jobs(date(2040, 12, 25), Schedule()) == []
+    assert len(todays_jobs(date(2040, 12, 26), Schedule())) == 6
+
+
+async def test_reconcile_shrinks_bracket_stop_of_expired_partial_entry(tmp_path):
+    """I3: 6 of 10 filled while down, the DAY entry expired, the stop still at 10."""
+    clock = FakeClock(ny(2026, 12, 9, 9, 0))
+    fb = FlakyBroker()
+    p = entry(state="working")
+    entry_id, stop_id = await fb.place_entry(p)
+    await fb.emit_fill(entry_id, qty=6, price=100.0, deliver=False)
+    await fb.emit_order_status(entry_id, "Cancelled")  # DAY order expired overnight
+    app = make_app(tmp_path, clock, fb)
+    app.store.save_proposal(p)
+    await app.start()
+    assert state(app, p) == "filled"
+    assert fb.stop_qty_changes == [(stop_id, 6)]
+    assert fb.order(stop_id).qty == 6
+    assert "OVER-PROTECTED AAPL" in app.fake_notes.joined()

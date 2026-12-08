@@ -752,3 +752,83 @@ async def test_cancel_working_entries_keeps_stops_of_partial_fills(env):
     assert env.broker.order(a_stop.ib_order_id).qty == 4  # stop resized, kept
     assert await env.orders(b.order_ref) == []
     assert "HALT" in env.notes.joined()
+
+
+# --- Task 12 fix round 1: stop coverage (I2, I3), cancel lock (M4) ------------------------
+
+async def test_on_fill_raises_rearmed_stop_when_more_fills(env):
+    """Owner cancels the bracket stop; 4 fill (stop re-armed for 4); 6 more fill: the
+    stop must grow to 10, not leave 6 shares naked."""
+    env.broker.on_order_status(env.ex.on_order_status)
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    await env.broker.emit_order_status(stop.ib_order_id, "Cancelled")
+    await env.broker.emit_fill(entry.ib_order_id, qty=4, price=100.0)
+    ((_, new_id),) = env.broker.placed_stops
+    assert env.broker.order(new_id).qty == 4
+    await env.broker.emit_fill(entry.ib_order_id, qty=6, price=100.0)
+    assert env.broker.stop_qty_changes == [(new_id, 10)]
+    assert env.broker.order(new_id).qty == 10
+    assert len(env.broker.placed_stops) == 1
+    assert "resized to 10" in env.notes.joined()
+
+
+def _held_stock(env, p, filled: int, stop_qty: int, stop_id: int = 700) -> None:
+    env.store.log_event("fill", {"id": p.id, "kind": "entry", "order": 600, "qty": filled,
+                                 "cum_qty": filled, "price": 100.0, "ts": "x"})
+    env.broker.add_position(Position(instrument=STK, qty=filled, avg_cost=100.0,
+                                     market_value_usd=filled * 100.0,
+                                     risk_usd=filled * 100.0))
+    env.broker.add_open_order(OpenOrder(order_ref=p.order_ref, ib_order_id=stop_id,
+                                        instrument=STK, side="SELL", qty=stop_qty, filled=0,
+                                        kind="stop", price=95.0))
+
+
+async def test_verify_stops_raises_short_stop(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=4)
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [(700, 10)]
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED AAPL" in env.notes.joined()
+
+
+async def test_verify_stops_shrinks_over_cover(env):
+    """Entry of 10, 6 filled, its DAY order gone, the bracket stop still at 10."""
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=6, stop_qty=10)
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [(700, 6)]
+    assert "OVER-PROTECTED AAPL" in env.notes.joined()
+
+
+async def test_verify_stops_leaves_working_bracket_alone(env):
+    """A partly filled entry still working: its full-size bracket stop is correct."""
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    await env.broker.emit_fill(entry.ib_order_id, qty=4, price=100.0)
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
+
+
+async def test_verify_stops_never_cancels_without_confirmed_holding(env):
+    p = env.add(state="filled", qty=10)
+    _held_stock(env, p, filled=10, stop_qty=10)
+    env.broker._positions.clear()  # IB shows nothing held
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.cancelled == []
+    assert "check manually" in env.notes.joined()
+
+
+async def test_halt_and_eod_cancel_do_not_overlap(env):
+    import asyncio
+
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    n1, n2 = await asyncio.gather(env.ex.cancel_working_entries("HALT"),
+                                  env.ex.cancel_working_entries("EOD"))
+    assert sorted([n1, n2]) == [0, 1]  # the second saw it already cancelled
+    assert env.state(p) == "cancelled"

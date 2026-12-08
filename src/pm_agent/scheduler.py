@@ -20,13 +20,15 @@ EARLY_CLOSE_EOD_LEAD = timedelta(minutes=10)
 JOB_NAMES = ("morning", "proposals", "review", "eod_cancel", "journal")
 
 
-@lru_cache(maxsize=1)
-def _xnys() -> xcals.ExchangeCalendar:
-    return xcals.get_calendar("XNYS")
+@lru_cache(maxsize=4)
+def _xnys(year: int) -> xcals.ExchangeCalendar:
+    """XNYS covering ``year`` ± 1. Keyed by year, so a process running for years never
+    asks a calendar built at startup about a date past its end (DateOutOfBounds)."""
+    return xcals.get_calendar("XNYS", start=f"{year - 1}-01-01", end=f"{year + 1}-12-31")
 
 
 def _session_bounds(day: date) -> tuple[datetime, datetime] | None:
-    cal = _xnys()
+    cal = _xnys(day.year)
     if not cal.is_session(day.isoformat()):
         return None
     open_ = cal.session_open(day.isoformat()).to_pydatetime().astimezone(NY)
