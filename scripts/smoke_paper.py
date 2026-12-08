@@ -22,6 +22,12 @@ What it does, in order:
 6. Prints ``SMOKE OK`` only if every step passed. If the order filled it says
    ``FILLED n AAPL: sell by hand`` and exits 1.
 
+Before step 2 it also makes one tiny Claude API call through the agent's own
+``ClaudeLLM`` (a structured ``{"ok": true}`` answer, effort low; its token count goes to a
+throwaway in-memory store, not the agent's database) and prints ``LLM CHECK OK`` or
+``LLM CHECK FAILED``. The IB and Telegram steps run the same either way, but a failed
+check is never ``SMOKE OK``: it ends ``LLM CHECK FAILED ... SMOKE NOT OK`` and exits 4.
+
 The ``pm-`` prefix on the order reference is required: ``IBBroker.cancel`` refuses to
 touch orders without it (those are treated as the owner's manual orders).
 
@@ -30,7 +36,8 @@ only in this process. Whatever happens after the order is sent (an error, Ctrl-C
 script cancels it before exiting; if it cannot confirm that, it says so loudly and you
 must cancel the ``pm-SMOKE-...`` order by hand in TWS or IBKR Mobile.
 
-Exit codes: 0 SMOKE OK, 1 failed, 2 refused (not paper), 3 not approved, 130 Ctrl-C.
+Exit codes: 0 SMOKE OK, 1 failed, 2 refused (not paper), 3 not approved, 4 everything
+passed but the LLM check, 130 Ctrl-C.
 """
 
 import argparse
@@ -47,6 +54,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 from typing import Any
+
+from pydantic import BaseModel
 
 from pm_agent.broker.base import AccountSafetyError, Broker, BrokerModeError, OpenOrder
 from pm_agent.config import Settings
@@ -66,6 +75,7 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
 EXIT_NOT_APPROVED = 3
+EXIT_LLM_FAILED = 4
 EXIT_INTERRUPTED = 130
 
 
@@ -100,6 +110,29 @@ def interrupted_message(state: SmokeState) -> str:
         return "Interrupted. Cleanup confirmed: no smoke order is resting and it did not fill."
     return (f"WARNING: interrupted before cleanup was confirmed. Cancel any {state.order_ref} "
             "order by hand in TWS or IBKR Mobile NOW, and check for an AAPL position.")
+
+
+# --- LLM check -------------------------------------------------------------------------
+
+class LLMPing(BaseModel):
+    ok: bool
+
+
+async def llm_check(llm: Any, out: Callable[[str], None]) -> bool:
+    """One tiny structured call through the agent's LLM client. Never raises."""
+    try:
+        r = await llm.parse(system="Health check of a trading agent's API access. "
+                                   "Answer with ok = true.",
+                            user='{"ping": true}', schema=LLMPing, effort="low")
+    except Exception as e:  # noqa: BLE001 - the check reports, it never aborts the smoke
+        out(f"LLM CHECK FAILED: {type(e).__name__}: {e}")
+        return False
+    if not isinstance(r, LLMPing) or not r.ok:
+        out("LLM CHECK FAILED: no valid answer from Claude (API key or login, token "
+            "budget, refusal or network: see the warning logged above)")
+        return False
+    out("LLM CHECK OK")
+    return True
 
 
 # --- pure helpers ---------------------------------------------------------------------
@@ -264,14 +297,16 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
                     timeout_s: float = APPROVAL_TIMEOUT_S, wait_s: float = WAIT_S,
                     poll_s: float = POLL_S,
                     clock: Callable[[], datetime] = _utcnow,
-                    state: SmokeState | None = None) -> int:
-    """The whole smoke test; returns the exit code. See the module docstring."""
+                    state: SmokeState | None = None, llm: Any | None = None) -> int:
+    """The whole smoke test; returns the exit code. See the module docstring.
+    ``llm``: the agent's LLM client for the one-call check (None: check skipped)."""
     state = state if state is not None else SmokeState()
     try:
         check_mode(settings)
     except SmokeRefused as e:
         out(f"REFUSED: {e}")
         return EXIT_REFUSED
+    llm_ok = True if llm is None else await llm_check(llm, out)
     connected = started = sending = done = False
     placed: list[int] = []
     p: Proposal | None = None
@@ -338,6 +373,12 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
             raise SmokeError(filled_message(n))
         state.clean = True
         out("Cancelled: IB no longer lists the order, and it did not fill.")
+        if not llm_ok:
+            await _send(notifier, f"Smoke test {p.id}: placed, seen working, cancelled; "
+                                  "LLM CHECK FAILED. SMOKE NOT OK", out)
+            out("LLM CHECK FAILED: IB and Telegram are fine but the agent cannot reach "
+                "Claude. SMOKE NOT OK")
+            return EXIT_LLM_FAILED
         await _send(notifier, f"Smoke test {p.id}: placed, seen working, cancelled. "
                               "SMOKE OK", out)
         out("SMOKE OK")
@@ -363,6 +404,28 @@ async def run_smoke(settings: Settings, broker: Broker, notifier: Any, *,
 
 
 # --- entry point (real IB Gateway and Telegram; never run by the test suite) --------------
+
+class _NoLLM:
+    """Stands in when the Claude client cannot even be built (e.g. no API key)."""
+
+    def __init__(self, err: Exception) -> None:
+        self._err = err
+
+    async def parse(self, **kw: Any) -> None:
+        raise self._err
+
+
+def _llm(settings: Settings) -> Any:
+    """The agent's own ClaudeLLM over a throwaway in-memory store (the token count of
+    the check never touches the agent's database or its daily budget)."""
+    try:
+        from pm_agent.brain.client import ClaudeLLM
+        from pm_agent.store import Store
+
+        return ClaudeLLM(Store(":memory:"), settings)
+    except Exception as e:  # noqa: BLE001 - reported by the check itself
+        return _NoLLM(e)
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Paper-account smoke test (see the docstring).")
@@ -398,11 +461,12 @@ def main(argv: list[str] | None = None) -> int:
 
     notifier = TelegramNotifier(secrets.telegram_bot_token, secrets.telegram_chat_id, {},
                                 portfolio)
+    llm = _llm(settings)
     state = SmokeState()
     try:
         return asyncio.run(run_smoke(settings, broker, notifier,
                                      owner_chat_id=secrets.telegram_chat_id,
-                                     timeout_s=args.timeout, state=state))
+                                     timeout_s=args.timeout, state=state, llm=llm))
     except KeyboardInterrupt:
         print(interrupted_message(state))
         return EXIT_INTERRUPTED

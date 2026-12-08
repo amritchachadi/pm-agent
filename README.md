@@ -116,9 +116,9 @@ Do these once, in order. Tick each box.
 | Time | Job | What it does |
 |---|---|---|
 | 08:30 | morning | Saves NAV. Reads the market (VIX, yields, S&P 500 trend and breadth, today's economic dates, earnings dates). Claude picks the regime: `risk_on`, `neutral` or `risk_off`. That sets today's exposure budget (100% / 60% / 30% of NAV). Prepares candidate ideas. Checks the drawdown halt. Sends the daily **Heartbeat** message. |
-| 09:45 | proposals | Sizes each idea, runs the risk officer and the hard limits, and sends you at most 3 proposals. Skipped if trading is halted. Then the **expiry sweep** runs: agent options within 5 trading days of expiry get a close proposal; within 1 trading day they are closed automatically. |
-| 12:30 and 15:00 | review | Reviews the agent's own positions. May propose a full **exit** (needs your approval). Trims and stop changes come only as advisory notes (section 5). |
-| 15:55 | eod_cancel | Cancels entries that have not filled (no carry-over to tomorrow). A part-filled entry keeps a stop for the shares it bought. |
+| 09:45 | proposals | Sizes each idea, runs the risk officer and the hard limits, and sends you at most 3 proposals. Skipped if trading is halted. Then the **expiry sweep** runs: agent options within 5 trading days of expiry get a close proposal; within 1 trading day they are closed automatically. The sweep also runs at every review and after every start-up or reconnect during market hours, so it never depends on this job. |
+| 12:30 and 15:00 | review | Reviews the agent's own positions. May propose a full **exit** (needs your approval). Trims and stop changes come only as advisory notes (section 5). Runs even if the drawdown check fails (you get a message). Then the expiry sweep. |
+| 15:55 | eod_cancel | Cancels entries that have not filled (no carry-over to tomorrow). A part-filled entry keeps a stop for the shares it bought. Then checks every agent stop against what the agent holds and fixes stops that cover too little or too much. |
 | 16:30 | journal | NAV, P&L by position and by idea source, and a short lessons note. `/journal` shows it. |
 
 - Proposals expire after **30 minutes** (`approval_expiry_min`). Expired means nothing
@@ -126,7 +126,7 @@ Do these once, in order. Tick each box.
 - On early-close days, eod_cancel runs 10 minutes before the close, and reviews after the
   close are dropped.
 - If the agent starts mid-day, earlier jobs are not run. After an IB outage, a proposals
-  job more than 30 minutes late is skipped.
+  job more than 30 minutes late is skipped. The expiry sweep still runs in both cases.
 
 ---
 
@@ -201,7 +201,21 @@ cannot change them. Defaults:
   also drops "buy on a pullback below the market" ideas. **Review this tolerance before
   going live.**
 - **Stops live at IBKR.** Stock and futures entries go in with a GTC stop attached, so
-  the stop works even if the agent or the Mac is down.
+  the stop works even if the agent or the Mac is down. A stock or futures entry whose
+  stop is not below its limit price (for example after a re-quote moved the price
+  through the stop) is blocked when you approve it.
+- **One exit at a time per position.** While an agent exit, trim or expiry close is
+  working at IBKR (or another one was approved first), a second one is refused with
+  `FAILED ... exit already in flight`. Wait for the first to fill or expire.
+- **IBKR rejections and outside cancels are reported.** If IBKR rejects an agent order,
+  or it is cancelled outside the agent (by you in TWS, or a DAY exit expiring), you get
+  `REJECTED by IB: ...` or `CANCELLED at IB: ...` with IBKR's reason and how much filled.
+  A rejected exit means the position is **still held** with its stop live. At 15:55,
+  an entry the agent still thought was working but IBKR no longer lists is reported as
+  `EOD: entry ... has no live order at IB`.
+- **Options too close to expiry are refused.** Claude picks the option contract. An
+  option or spread entry expiring within 5 trading days (`expiry_propose_days`) is
+  dropped before you see it, and blocked if you approve one.
 
 ---
 
@@ -218,7 +232,12 @@ developer what you saw. Until item 5 passes, trims stay off.
      checks it is gone, and checks that it never filled.
    - **The agent must stay stopped while the smoke test runs.** Start it again
      afterwards.
-   - Look for: the account starts with `DU`, and the last line is **`SMOKE OK`**.
+   - Look for: the account starts with `DU`, `LLM CHECK OK` near the top (one tiny
+     Claude API call through the agent's own client), and the last line is **`SMOKE
+     OK`**.
+   - If it prints `LLM CHECK FAILED`, IBKR and Telegram were still tested, but the agent
+     cannot reach Claude (API key or login, network): the run ends `SMOKE NOT OK` and
+     exits with code 4. Fix the Claude access and run it again.
    - If it prints `WARNING ... Cancel ... by hand`, cancel the `pm-SMOKE-...` order in
      TWS, and check for an AAPL position.
    - If it prints `FILLED n AAPL: sell by hand`, the test order was executed. Sell those
@@ -318,11 +337,14 @@ project folder. Ctrl-C stops it.
 | `STOPPED: ...` | Wrong account or mode. Jobs stopped. | Fix, then unload and load. |
 | `HALT latched: drawdown ...` | Down 10% from the peak. No new entries. | Decide; `/resume` lifts it and resets the peak. |
 | `AUTO-CLOSE ...` | An option was closed 1 trading day before expiry. | Nothing; check the fill. |
+| `REJECTED by IB: ...` / `CANCELLED at IB: ...` | IBKR refused an agent order, or it was cancelled outside the agent. The message says what filled. For an exit, the position is still held. | Read IBKR's reason; re-propose or act by hand. |
+| `EOD: entry ... has no live order at IB` | An entry vanished at IBKR without a message reaching the agent. | Check the order history in TWS. |
 | `FAILED ...` / `Job ... failed` | Something did not happen. Nothing was sent unless it says so. | Read the message; check the log. |
 
 ### Stop everything quickly
 
 1. Send **`/halt`**. No new entries; unfilled entries are cancelled. Stops and exits stay.
+   If IB is down at that moment, the cancel happens as soon as it reconnects.
 2. Unload launchd: `launchctl unload ~/Library/LaunchAgents/com.pm-agent.plist`.
 3. Your stops stay at IBKR (GTC) while the agent is off. To close positions, do it by hand
    in TWS or IBKR Mobile, and **cancel the agent's `pm-...:stop` orders afterwards**.
@@ -348,6 +370,10 @@ project folder. Ctrl-C stops it.
       `futures_min_nav_usd`).
 - [ ] Margin or cash account, your options trading level, long-only stocks, and the
       automatic close of options before expiry.
+- [ ] **Option tick sizes and contract choice.** Option limit prices are rounded to the
+      cent, and Claude picks the contract itself (only the expiry floor is checked). Decide
+      whether that is acceptable, or ask for tick rounding from IBKR's contract details
+      and code-side contract selection first.
 - [ ] Then, and only then: `mode: live`, `live_trading: true`, `ib_port: 4001`, IB
       Gateway on the live account, and restart.
 
@@ -364,12 +390,16 @@ Claude is not a licensed advisor. These are your calls.
 - Below-market "pullback" stock entries are dropped by the 0.5% price tolerance.
 - After an outage longer than a day, fills from earlier days are not caught up. You get a
   mismatch message and fix it by hand.
-- Full stop checks (including shrinking stops that cover too much) run only at start-up
-  and after a reconnect. An over-sized stop after a part-filled entry can stay until then.
+- Full stop checks (including shrinking stops that cover too much) run at start-up, after
+  a reconnect and once a day after the 15:55 cancel. An over-sized stop after a
+  part-filled entry can stay until then.
 - The drawdown halt is checked at the scheduled jobs and before each entry is sent, not
   continuously during the day.
 - Option limit prices are rounded to the cent, not to each option's tick size. IBKR may
-  reject some option orders; you get a `FAILED` message.
+  reject some option orders; you get a `REJECTED by IB: ...` message with IBKR's reason.
+- Claude picks option contracts (strike and expiry) without seeing the option chain. The
+  code refuses expiries within 5 trading days, but a strike may not exist or may be
+  illiquid; IBKR or the liquidity limits then reject it.
 - Credit spreads cannot trade even if you allow them. They are off by default.
 - `config/sp100.txt` and `config/econ_calendar.yaml` are maintained by hand and were
   written from memory.

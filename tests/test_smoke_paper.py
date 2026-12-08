@@ -387,3 +387,40 @@ def test_interrupted_message_cases():
     assert "FILLED 1 AAPL" in smoke.interrupted_message(filled)
     clean = smoke.SmokeState(order_ref="pm-SMOKE-x", clean=True)
     assert "WARNING" not in smoke.interrupted_message(clean)
+
+
+# -- final review M6: one Claude API call ------------------------------------------------
+
+class PingLLM:
+    def __init__(self, answer="ok") -> None:
+        self.answer = answer
+        self.calls: list[dict] = []
+
+    async def parse(self, *, system, user, schema, effort):
+        self.calls.append({"schema": schema, "effort": effort})
+        if self.answer == "raise":
+            raise RuntimeError("no api key")
+        if self.answer is None:
+            return None  # ClaudeLLM.parse returns None on any API failure
+        return schema(ok=True)
+
+
+async def test_llm_check_ok_then_smoke_ok():
+    fb, note, llm = broker(), FakeNotifier(True), PingLLM()
+    code, out = await run(fb, note, llm=llm)
+    assert code == smoke.EXIT_OK and out.rstrip().endswith("SMOKE OK")
+    assert "LLM CHECK OK" in out
+    assert len(llm.calls) == 1 and llm.calls[0]["effort"] == "low"
+
+
+@pytest.mark.parametrize("answer", [None, "raise"])
+async def test_llm_check_failure_is_not_smoke_ok_and_orders_are_unchanged(answer):
+    fb, note = broker(), FakeNotifier(True)
+    code, out = await run(fb, note, llm=PingLLM(answer))
+    assert code == smoke.EXIT_LLM_FAILED and code != 0
+    assert "LLM CHECK FAILED" in out and "SMOKE OK" not in out
+    # the order part ran exactly as without the check
+    (placed,) = fb.placed_entries
+    assert placed.id.startswith("SMOKE-") and placed.limit_price == 100.0
+    assert fb.cancelled == [1] and await fb.open_orders() == []
+    assert any("LLM CHECK FAILED" in t for t in note.texts)
