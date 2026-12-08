@@ -45,11 +45,11 @@ def test_roundtrip_proposal_json(s):
 def test_save_proposal_is_upsert(s):
     p = make_proposal()
     s.save_proposal(p)
-    p2 = p.model_copy(update={"state": "blocked", "block_reason": "limit"})
+    p2 = p.model_copy(update={"block_reason": "limit"})
     s.save_proposal(p2)
     assert len(s.list_proposals()) == 1
     got = s.get_proposal(p.id)
-    assert got.state == "blocked" and got.block_reason == "limit"
+    assert got.state == "pending" and got.block_reason == "limit"
 
 
 def test_transition_compare_and_set(s):
@@ -153,3 +153,78 @@ def test_file_db_wal_and_persistence(tmp_path):
     assert s2.get_proposal(p.id).state == "approved"
     assert not s2.transition(p.id, {"pending"}, "approved")
     s2.close()
+
+
+def test_save_proposal_preserves_stored_state(s):
+    p = make_proposal()
+    s.save_proposal(p)
+    assert s.transition(p.id, {"pending"}, "approved")
+    s.save_proposal(p.model_copy(update={"qty": 99}))  # stale: state=pending
+    got = s.get_proposal(p.id)
+    assert got.state == "approved" and got.qty == 99
+    row = s._conn.execute("SELECT state FROM proposals WHERE id=?", (p.id,)).fetchone()
+    assert row["state"] == "approved"
+
+
+def test_new_proposal_inserted_with_its_state(s):
+    p = make_proposal(state="blocked")
+    s.save_proposal(p)
+    assert s.get_proposal(p.id).state == "blocked"
+
+
+def test_concurrent_transition_exactly_one_wins(tmp_path):
+    import threading
+
+    store = Store(tmp_path / "c.db")
+    p = make_proposal()
+    store.save_proposal(p)
+    n = 16
+    barrier = threading.Barrier(n)
+    results, errors = [], []
+
+    def work():
+        barrier.wait()
+        try:
+            results.append(store.transition(p.id, {"pending"}, "approved"))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert results.count(True) == 1 and results.count(False) == n - 1
+    count = store._conn.execute(
+        "SELECT COUNT(*) FROM events WHERE kind='transition'"
+    ).fetchone()[0]
+    assert count == 1
+    store.close()
+
+
+def test_transition_rolls_back_state_if_event_insert_fails(s):
+    p = make_proposal()
+    s.save_proposal(p)
+    s._conn.execute(
+        "CREATE TRIGGER boom BEFORE INSERT ON events"
+        " BEGIN SELECT RAISE(ABORT, 'boom'); END"
+    )
+    with pytest.raises(Exception, match="boom"):
+        s.transition(p.id, {"pending"}, "approved")
+    row = s._conn.execute(
+        "SELECT state, json FROM proposals WHERE id=?", (p.id,)
+    ).fetchone()
+    assert row["state"] == "pending"
+    assert json.loads(row["json"])["state"] == "pending"
+    s._conn.execute("DROP TRIGGER boom")
+    assert s.transition(p.id, {"pending"}, "approved")  # no stuck transaction
+
+
+def test_transition_event_and_row_share_timestamp(s):
+    p = make_proposal()
+    s.save_proposal(p)
+    s.transition(p.id, {"pending"}, "approved")
+    ts = s._conn.execute("SELECT ts FROM events").fetchone()["ts"]
+    ua = s._conn.execute("SELECT updated_at FROM proposals").fetchone()["updated_at"]
+    assert ts == ua
