@@ -67,10 +67,12 @@ async def test_entry_bracket_fill_and_exit():
     await fb.cancel(entry_id)
     assert fb.cancelled == [entry_id]
 
-    (exit_id,) = await fb.place_exit(prop(id="x1", kind="exit", side="SELL", qty=6,
-                                          stop_price=None, limit_price=101.0))
+    exit_id, new_stop = await fb.place_exit(prop(id="x1", kind="exit", side="SELL", qty=6,
+                                                 stop_price=None, limit_price=101.0))
     assert stop_id in fb.cancelled  # working stop cancelled first
-    await fb.emit_fill(exit_id, qty=6, price=101.0)
+    assert fb.oca_exits == [(exit_id, new_stop, "oca-x1")]
+    assert fb.order(new_stop).qty == 6 and fb.order(new_stop).order_ref == "pm-abc"
+    await fb.emit_fill(exit_id, qty=6, price=101.0)  # OCA removes the stop too
     assert await fb.positions() == [] and await fb.open_orders() == []
     assert [p.id for p in fb.placed_entries] == ["abc"]
     assert [p.id for p in fb.placed_exits] == ["x1"]
@@ -92,3 +94,97 @@ async def test_disconnect_and_failures():
     with pytest.raises(RuntimeError):
         await fb.place_entry(prop())
     assert fb.placed_entries == []
+
+
+async def _held(fb, qty=10):
+    entry_id, stop_id = await fb.place_entry(prop(qty=qty))
+    await fb.emit_fill(entry_id, qty=qty, price=100.0)
+    return stop_id
+
+
+EXIT = {"id": "x1", "kind": "exit", "side": "SELL", "qty": 10, "stop_price": None,
+        "limit_price": 101.0}
+
+
+async def test_manual_orders_are_never_touched():
+    from pm_agent.broker.base import OpenOrder
+
+    fb = FakeBroker()
+    fb.add_open_order(OpenOrder(order_ref="", ib_order_id=50, instrument=STK, side="SELL",
+                                qty=1, filled=0, kind="entry", price=90.0))
+    with pytest.raises(PermissionError):
+        await fb.cancel(50)
+    with pytest.raises(PermissionError):
+        await fb.modify_stop_qty(50, 1)
+    assert fb.cancelled == [] and fb.stop_qty_changes == []
+
+
+async def test_duplicate_entry_refused():
+    fb = FakeBroker()
+    await fb.place_entry(prop())
+    with pytest.raises(RuntimeError):
+        await fb.place_entry(prop())
+    assert len(fb.placed_entries) == 1
+
+
+async def test_stop_cannot_fill_before_parent():
+    fb = FakeBroker()
+    _, stop_id = await fb.place_entry(prop())
+    with pytest.raises(RuntimeError):
+        await fb.emit_fill(stop_id, qty=10, price=95.0)
+
+
+async def test_exit_aborted_when_cancel_never_confirms():
+    from pm_agent.broker.base import ExitAborted
+
+    fb = FakeBroker()
+    stop_id = await _held(fb)
+    fb.stop_cancel_confirms = False
+    with pytest.raises(ExitAborted):
+        await fb.place_exit(prop(**EXIT))
+    assert fb.placed_exits == [] and fb.cancelled == [] and fb.order(stop_id).kind == "stop"
+
+
+async def test_exit_aborted_when_stop_has_fill():
+    from pm_agent.broker.base import ExitAborted
+
+    fb = FakeBroker()
+    stop_id = await _held(fb)
+    await fb.emit_fill(stop_id, qty=3, price=95.0)
+    with pytest.raises(ExitAborted):
+        await fb.place_exit(prop(**{**EXIT, "qty": 7}))
+    assert fb.placed_exits == []
+
+
+async def test_trim_keeps_full_stop_and_oca_reduces_it():
+    fb = FakeBroker()
+    await _held(fb)
+    exit_id, stop_id = await fb.place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
+    assert fb.order(stop_id).qty == 10
+    await fb.emit_fill(exit_id, qty=4, price=101.0)
+    assert fb.order(stop_id).qty == 6
+    (pos,) = await fb.positions()
+    assert pos.qty == 6
+
+
+async def test_exit_without_stop_is_single_order():
+    fb = FakeBroker()
+    (entry_id,) = await fb.place_entry(prop(stop_price=None))
+    await fb.emit_fill(entry_id, qty=10, price=100.0)
+    assert len(await fb.place_exit(prop(**EXIT))) == 1 and fb.oca_exits == []
+
+
+async def test_place_stop_rearms():
+    fb = FakeBroker()
+    entry_id, stop_id = await fb.place_entry(prop())
+    await fb.emit_fill(entry_id, qty=6, price=100.0)
+    await fb.cancel(entry_id)
+    await fb.cancel(stop_id)
+    new = await fb.place_stop("pm-abc", STK, 6, 95.0)
+    o = fb.order(new)
+    assert (o.kind, o.side, o.qty, o.price, o.order_ref) == ("stop", "SELL", 6, 95.0, "pm-abc")
+    assert fb.placed_stops == [("pm-abc", new)]
+    with pytest.raises(RuntimeError):
+        await fb.place_stop("pm-abc", STK, 6, 95.0)
+    with pytest.raises(LookupError):
+        await fb.place_stop("pm-zzz", Instrument(kind="STK", symbol="MSFT"), 1, 9.0)

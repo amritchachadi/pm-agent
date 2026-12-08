@@ -15,6 +15,7 @@ from ib_async import (
     Forex,
     Future,
     Option,
+    StopOrder,
     Order,
     OrderStatus,
     Stock,
@@ -464,3 +465,199 @@ async def test_combo_fill_emitted_once_from_bag_execution():
             h(trade, f)
     await broker.drain()
     assert [(e.order_ref, e.price, e.qty) for e in got] == [("pm-s", 3.2, 1.0)]
+
+
+# --- C1: protected exits (OCA), I4: place_stop, per-ref lock ----------------------------
+
+from ib_async import PortfolioItem  # noqa: E402
+
+from pm_agent.broker.base import ExitAborted  # noqa: E402
+from pm_agent.broker.ib import OCA_REDUCE_WITH_BLOCK, build_protected_exit, build_stop_order  # noqa: E402
+
+
+def test_build_protected_exit_shares_oca_group():
+    exit_o, stop_o = build_protected_exit(
+        prop(id="x1", kind="exit", side="SELL", qty=10, stop_price=None, limit_price=101),
+        "pm-abc", 95.0, 10, ids(),
+    )
+    assert exit_o.ocaGroup == stop_o.ocaGroup == "oca-x1"
+    assert exit_o.ocaType == stop_o.ocaType == OCA_REDUCE_WITH_BLOCK == 2
+    assert (exit_o.orderType, exit_o.tif, exit_o.orderRef) == ("LMT", "DAY", "pm-x1:exit")
+    assert (stop_o.orderType, stop_o.tif, stop_o.orderRef, stop_o.action) == (
+        "STP", "GTC", "pm-abc:stop", "SELL")
+    assert float(stop_o.totalQuantity) == 10 and float(stop_o.auxPrice) == 95.0
+    assert exit_o.transmit and stop_o.transmit
+
+
+def test_build_protected_trim_keeps_full_stop_qty():
+    _, stop_o = build_protected_exit(
+        prop(id="t1", kind="trim", side="SELL", qty=4, stop_price=None), "pm-abc", 95.0, 10, ids()
+    )
+    assert float(stop_o.totalQuantity) == 10
+
+
+def test_build_protected_exit_validates():
+    p = prop(id="x1", kind="exit", side="SELL", qty=10, stop_price=None)
+    with pytest.raises(ValueError):
+        build_protected_exit(p, "pm-abc", 95.0, 5, ids())  # oversell
+    with pytest.raises(ValueError):
+        build_protected_exit(p, "pm-abc", 95.0, -10, ids())  # wrong side
+    with pytest.raises(ValueError):
+        build_stop_order("pm-abc:stop", "SELL", 1, 95.0, ids())  # not an entry ref
+
+
+class OrderStub(StubIB):
+    """StubIB with open trades, a portfolio and scriptable cancel behaviour."""
+
+    def __init__(self, cancel="confirm"):
+        super().__init__()
+        self.connected = True
+        self.cancel_mode = cancel  # "confirm" | "never" | "fill"
+        self.trades = []
+        self.items = []
+        self.cancelled = []
+        n = iter(range(100, 1000))
+        self.client = SimpleNamespace(getReqId=lambda: next(n))
+
+    async def qualifyContractsAsync(self, c):
+        import asyncio
+
+        await asyncio.sleep(0)  # yield like a real round trip
+        c.conId = c.conId or 1
+        return [c]
+
+    def portfolio(self, account=""):
+        return self.items
+
+    def openTrades(self):
+        return [t for t in self.trades if t.orderStatus.status not in OrderStatus.DoneStates]
+
+    async def reqAllOpenOrdersAsync(self):
+        return self.openTrades()
+
+    def placeOrder(self, contract, order):
+        super().placeOrder(contract, order)
+        t = Trade(contract=contract, order=order,
+                  orderStatus=OrderStatus(orderId=order.orderId, status="Submitted"))
+        self.trades.append(t)
+        return t
+
+    def cancelOrder(self, order):
+        self.cancelled.append(order.orderId)
+        t = next(t for t in self.trades if t.order.orderId == order.orderId)
+        if self.cancel_mode == "confirm":
+            t.orderStatus.status = "Cancelled"
+        elif self.cancel_mode == "fill":
+            t.orderStatus.status, t.orderStatus.filled = "Filled", 10
+        return t
+
+
+def held(ib, qty=10, price=100.0):
+    ib.items.append(PortfolioItem(contract=Stock("AAPL", "NASDAQ", "USD"), position=qty,
+                                  marketPrice=price, marketValue=qty * price,
+                                  averageCost=price, account="DU123"))
+
+
+def working_stop(ib, oid=7, qty=10, price=95.0, filled=0):
+    t = Trade(contract=Stock("AAPL", "SMART", "USD"),
+              order=StopOrder("SELL", qty, price, orderId=oid, orderRef="pm-abc:stop", tif="GTC"),
+              orderStatus=OrderStatus(orderId=oid, status="Submitted", filled=filled))
+    ib.trades.append(t)
+    return t
+
+
+EXIT = dict(id="x1", kind="exit", side="SELL", qty=10, stop_price=None, limit_price=101.0)
+
+
+async def test_place_exit_cancels_stop_then_sends_oca_pair():
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib)
+    broker = IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2)
+    exit_id, stop_id = await broker.place_exit(prop(**EXIT))
+    assert ib.cancelled == [7]
+    (_, stop_o), (_, exit_o) = ib.placed
+    assert (stop_o.orderId, exit_o.orderId) == (stop_id, exit_id)
+    assert stop_o.orderRef == "pm-abc:stop" and exit_o.orderRef == "pm-x1:exit"
+    assert stop_o.ocaGroup == exit_o.ocaGroup == "oca-x1" and stop_o.ocaType == exit_o.ocaType == 2
+
+
+async def test_place_exit_aborts_when_cancel_not_confirmed():
+    ib = OrderStub(cancel="never")
+    held(ib)
+    working_stop(ib)
+    broker = IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2)
+    with pytest.raises(ExitAborted, match="not confirmed"):
+        await broker.place_exit(prop(**EXIT))
+    assert ib.placed == []
+
+
+async def test_place_exit_aborts_when_stop_fills_during_cancel():
+    ib = OrderStub(cancel="fill")
+    held(ib)
+    working_stop(ib)
+    with pytest.raises(ExitAborted, match="fills"):
+        await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    assert ib.placed == []
+
+
+async def test_place_exit_aborts_when_stop_already_filled():
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib, filled=3)
+    with pytest.raises(ExitAborted):
+        await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    assert ib.placed == [] and ib.cancelled == []
+
+
+async def test_place_exit_aborts_on_oversell_without_cancelling():
+    ib = OrderStub()
+    held(ib, qty=5)
+    working_stop(ib, qty=5)
+    with pytest.raises(ExitAborted):
+        await IBBroker(Mandate(), ib=ib).place_exit(prop(**EXIT))
+    assert ib.placed == [] and ib.cancelled == []
+
+
+async def test_place_exit_without_stop_sends_only_exit():
+    ib = OrderStub()
+    (exit_id,) = await IBBroker(Mandate(), ib=ib).place_exit(
+        prop(**{**EXIT, "instrument": OPT, "qty": 1}))
+    ((_, o),) = ib.placed
+    assert o.orderId == exit_id and o.ocaGroup == ""
+
+
+async def test_place_stop_rearms_opposite_side():
+    ib = OrderStub()
+    held(ib, qty=6)
+    oid = await IBBroker(Mandate(), ib=ib).place_stop("pm-abc", STK, 6, 95.0)
+    ((_, o),) = ib.placed
+    assert (o.orderId, o.action, o.orderType, o.tif, o.orderRef) == (
+        oid, "SELL", "STP", "GTC", "pm-abc:stop")
+    assert float(o.totalQuantity) == 6 and float(o.auxPrice) == 95.0
+
+
+async def test_place_stop_guards():
+    ib = OrderStub()
+    held(ib, qty=6)
+    broker = IBBroker(Mandate(), ib=ib)
+    with pytest.raises(ValueError):
+        await broker.place_stop("pm-abc", STK, 7, 95.0)  # more than held
+    with pytest.raises(LookupError):
+        await broker.place_stop("pm-zzz", Instrument(kind="STK", symbol="MSFT"), 1, 95.0)
+    await broker.place_stop("pm-abc", STK, 6, 95.0)
+    with pytest.raises(RuntimeError):
+        await broker.place_stop("pm-abc", STK, 6, 95.0)  # one stop per entry at a time
+    with pytest.raises(BrokerModeError):
+        await IBBroker(Mandate(mode="dry_run"), ib=ib).place_stop("pm-abc", STK, 6, 95.0)
+
+
+async def test_concurrent_place_entry_same_ref_places_once():
+    import asyncio
+
+    ib = OrderStub()
+    broker = IBBroker(Mandate(), ib=ib)
+    results = await asyncio.gather(broker.place_entry(prop()), broker.place_entry(prop()),
+                                   return_exceptions=True)
+    assert sum(isinstance(r, RuntimeError) for r in results) == 1
+    assert len(ib.placed) == 2  # one parent + its stop

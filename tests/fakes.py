@@ -9,12 +9,23 @@ Quick reference (used by Tasks 9–12)::
     fb.add_open_order(OpenOrder(...))       # seed working orders (e.g. after a "restart")
     ids = await fb.place_entry(p)           # -> [entry_id] or [entry_id, stop_id]
     await fb.emit_fill(entry_id, qty=6, price=100.0)   # calls on_fill callbacks
+    exit_id, stop_id = await fb.place_exit(x)          # stop + exit as an OCA pair (C1)
+    fb.stop_cancel_confirms = False         # next protected place_exit -> ExitAborted
+    stop_id = await fb.place_stop("pm-abc", inst, 6, 95.0)  # re-arm a stop
     await fb.emit_order_status(entry_id, "Cancelled")  # calls on_order_status callbacks
     await fb.emit_disconnect()              # calls on_disconnect callbacks
 
-Recorded calls: ``placed_entries`` / ``placed_exits`` (Proposals), ``cancelled`` (order
-IDs), ``stop_qty_changes`` ((order ID, qty)). ``fail_next_place = Exc(...)`` makes the
-next place_entry/place_exit raise it without recording anything.
+Recorded calls: ``placed_entries`` / ``placed_exits`` (Proposals, successful calls
+only), ``placed_stops`` ((entry order_ref, stop id)), ``cancelled`` (order IDs),
+``stop_qty_changes`` ((order ID, qty)), ``oca_exits`` ((exit id, stop id, oca group)).
+``fail_next_place = Exc(...)`` makes the next place_* call raise it, recording nothing.
+
+Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
+(PermissionError); place_entry refuses an order_ref that already has an open entry
+(RuntimeError); a bracket stop cannot fill before its parent has filled; place_exit with
+a working stop cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
+the stop has a fill), then opens a new stop for the full held qty plus the exit in one
+OCA group: a fill on either reduces the other.
 """
 
 from collections.abc import Awaitable, Callable
@@ -25,10 +36,12 @@ import pandas as pd
 
 from pm_agent.broker.base import (
     BrokerModeError,
+    ExitAborted,
     FillEvent,
     OpenOrder,
     OrderUpdate,
     check_account,
+    is_agent_ref,
 )
 from pm_agent.config import Mandate
 from pm_agent.models import Instrument, Position, Proposal, Quote
@@ -61,7 +74,12 @@ class FakeBroker:
         self.placed_exits: list[Proposal] = []
         self.cancelled: list[int] = []
         self.stop_qty_changes: list[tuple[int, int]] = []
+        self.placed_stops: list[tuple[str, int]] = []
+        self.oca_exits: list[tuple[int, int, str]] = []
         self.fail_next_place: Exception | None = None
+        self.stop_cancel_confirms = True
+        self._oca: dict[int, int] = {}  # order id -> OCA sibling id
+        self._parent_of: dict[int, int] = {}  # bracket stop id -> entry id
         self._fill_cbs: list[Callable[[FillEvent], Awaitable[None]]] = []
         self._status_cbs: list[Callable[[OrderUpdate], Awaitable[None]]] = []
         self._disc_cbs: list[Callable[[], Awaitable[None]]] = []
@@ -162,43 +180,91 @@ class FakeBroker:
                                       price=price)
         return oid
 
+    def _open(self, order_ref: str, kind: str) -> list[OpenOrder]:
+        return [o for o in self._orders.values() if o.order_ref == order_ref and o.kind == kind]
+
+    def _held(self, inst: Instrument) -> float:
+        pos = self._positions.get(inst)
+        return pos.qty if pos else 0.0
+
     async def place_entry(self, p: Proposal) -> list[int]:
         self._guard()
+        if self._open(p.order_ref, "entry"):
+            raise RuntimeError(f"an open order with ref {p.order_ref} already exists")
         self.placed_entries.append(p)
         ids = [self._new_order(p.order_ref, p.instrument, p.side, p.qty, "entry", p.limit_price)]
         if p.stop_price is not None and p.instrument.kind in _STOP_KINDS:
             stop_side = "SELL" if p.side == "BUY" else "BUY"
             ids.append(self._new_order(p.order_ref, p.instrument, stop_side, p.qty, "stop",
                                        p.stop_price))
+            self._parent_of[ids[1]] = ids[0]
         return ids
 
     async def place_exit(self, p: Proposal) -> list[int]:
-        """Cancels the instrument's working stops (trim: shrinks them by p.qty) first."""
+        """[exit_id] without a working stop; else [exit_id, new_stop_id] (OCA pair)."""
         self._guard()
+        if self._open(p.order_ref, "exit"):
+            raise RuntimeError(f"an open exit with ref {p.order_ref} already exists")
+        stops = [o for o in self._orders.values()
+                 if o.kind == "stop" and o.instrument == p.instrument and is_agent_ref(o.order_ref)]
+        if not stops:
+            self.placed_exits.append(p)
+            return [self._new_order(p.order_ref, p.instrument, p.side, p.qty, "exit", p.limit_price)]
+        if any(o.filled > 0 for o in stops):
+            raise ExitAborted("working stop already has fills; exit not sent")
+        if len({o.price for o in stops}) != 1:
+            raise ExitAborted("working stops disagree on price")
+        held = self._held(p.instrument)
+        reduce_side = "SELL" if held > 0 else "BUY"
+        if held == 0 or p.side != reduce_side or p.qty > abs(held):
+            raise ExitAborted(f"{p.side} {p.qty} does not reduce a position of {held:g}")
+        if not self.stop_cancel_confirms:
+            raise ExitAborted("cancel of stop not confirmed; exit not sent")
+        for o in stops:
+            await self.cancel(o.ib_order_id)
         self.placed_exits.append(p)
-        to_remove = float(p.qty)
-        for o in [o for o in self._orders.values() if o.kind == "stop" and o.instrument == p.instrument]:
-            left = o.qty - o.filled
-            if p.kind != "trim" or left <= to_remove:
-                await self.cancel(o.ib_order_id)
-                to_remove -= left
-            elif to_remove > 0:
-                await self.modify_stop_qty(o.ib_order_id, int(left - to_remove))
-                to_remove = 0
-        return [self._new_order(p.order_ref, p.instrument, p.side, p.qty, "exit", p.limit_price)]
+        stop_id = self._new_order(stops[0].order_ref, p.instrument, reduce_side, abs(held),
+                                  "stop", stops[0].price)
+        exit_id = self._new_order(p.order_ref, p.instrument, p.side, p.qty, "exit", p.limit_price)
+        self._oca[stop_id], self._oca[exit_id] = exit_id, stop_id
+        self.oca_exits.append((exit_id, stop_id, f"oca-{p.id}"))
+        return [exit_id, stop_id]
+
+    async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
+                         stop_price: float) -> int:
+        self._guard()
+        if not is_agent_ref(entry_order_ref) or ":" in entry_order_ref:
+            raise ValueError(f"{entry_order_ref!r} is not an agent entry order_ref")
+        if instrument.kind not in {"STK", "FUT", "FOP"}:
+            raise ValueError(f"no broker stops for {instrument.kind}")
+        if self._open(entry_order_ref, "stop"):
+            raise RuntimeError(f"an open stop for {entry_order_ref} already exists")
+        held = self._held(instrument)
+        if held == 0:
+            raise LookupError(f"no {instrument.symbol} position to protect")
+        if qty > abs(held):
+            raise ValueError(f"stop qty {qty} exceeds held {abs(held):g}")
+        oid = self._new_order(entry_order_ref, instrument, "SELL" if held > 0 else "BUY", qty,
+                              "stop", stop_price)
+        self.placed_stops.append((entry_order_ref, oid))
+        return oid
 
     async def cancel(self, ib_order_id: int) -> None:
         if ib_order_id not in self._orders:
             raise LookupError(f"no open order {ib_order_id}")
+        if not is_agent_ref(self._orders[ib_order_id].order_ref):
+            raise PermissionError(f"order {ib_order_id} is the owner's manual order; not touched")
         self.cancelled.append(ib_order_id)
         del self._orders[ib_order_id]
 
     async def modify_stop_qty(self, ib_order_id: int, qty: int) -> None:
         if self.mandate is not None and self.mandate.mode == "dry_run":
             raise BrokerModeError("modify_stop_qty in dry_run")
+        if qty <= 0:
+            raise ValueError("stop qty must be positive; cancel the stop instead")
         o = self._orders[ib_order_id]
-        if o.kind != "stop":
-            raise PermissionError(f"order {ib_order_id} is not a stop")
+        if o.kind != "stop" or not is_agent_ref(o.order_ref):
+            raise PermissionError(f"order {ib_order_id} is not an agent stop")
         self.stop_qty_changes.append((ib_order_id, qty))
         self._orders[ib_order_id] = replace(o, qty=float(qty))
 
@@ -207,8 +273,22 @@ class FakeBroker:
     async def emit_fill(self, ib_order_id: int, qty: float, price: float,
                         ts: datetime | None = None, update_positions: bool = True) -> FillEvent:
         """Fill ``qty`` of an open order at ``price``: updates the order (removed when
-        complete), the position (unless ``update_positions=False``) and calls on_fill."""
+        complete), its OCA sibling (reduced by ``qty``), the position (unless
+        ``update_positions=False``) and calls on_fill. A bracket stop cannot fill while
+        its parent entry is open and unfilled (RuntimeError)."""
         o = self._orders[ib_order_id]
+        parent = self._orders.get(self._parent_of.get(ib_order_id, -1))
+        if parent is not None and parent.filled == 0:
+            raise RuntimeError(f"stop {ib_order_id} cannot fill before its parent entry fills")
+        sib_id = self._oca.pop(ib_order_id, None)
+        if sib_id is not None and sib_id in self._orders:
+            sib = self._orders[sib_id]
+            if sib.qty - qty <= sib.filled:
+                del self._orders[sib_id]
+                self._oca.pop(sib_id, None)
+            else:
+                self._orders[sib_id] = replace(sib, qty=sib.qty - qty)
+                self._oca[ib_order_id] = sib_id
         cum = o.filled + qty
         if cum >= o.qty:
             del self._orders[ib_order_id]

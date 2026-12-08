@@ -16,6 +16,19 @@ fill straight to its proposal.
 Orders without a ``pm-`` reference are the owner's manual orders. They are reported with
 ``kind="entry"`` and their raw reference (possibly ``""``) so they count toward limits,
 but the agent never cancels or modifies them: use ``is_agent_ref(order_ref)`` to tell.
+
+Exits (spec §7: the stop stays live at IBKR)
+-------------------------------------------
+``place_exit`` on a position with a working agent stop first cancels that stop and waits
+for IB to confirm the cancel; if it cannot confirm, or the stop already has a fill, it
+raises ``ExitAborted`` and sends nothing. It then transmits a fresh GTC stop (same price,
+full held qty, ref ``pm-<entry id>:stop``) and the DAY limit exit together in one OCA group
+(``ocaType=2``: a fill on either reduces the other), so the position stays protected if
+the exit never fills and cannot be oversold. Trims use the same flow.
+
+Spreads: IB reports spread positions as separate option legs; reassembling them into a
+SPREAD instrument is the caller's job. A SPREAD exit is sent as a BAG with the proposal's
+side (SELL to close a debit spread, which reverses every leg's action).
 """
 
 from collections.abc import Awaitable, Callable
@@ -42,6 +55,17 @@ class BrokerModeError(RuntimeError):
     """An order-changing call was made in a mode that forbids it (dry_run)."""
 
 
+class ExitAborted(RuntimeError):
+    """``place_exit`` sent nothing: the working stop's cancel was not confirmed, or the
+    stop had already (partly) filled. ``reason`` says which. If the cancel was sent but
+    not confirmed, the stop may still end up cancelled: re-read open orders and re-arm
+    with ``place_stop`` if needed."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class OpenOrder:
     order_ref: str  # proposal order_ref ("pm-<id>"), or the raw ref of a manual order
@@ -56,6 +80,9 @@ class OpenOrder:
 
 @dataclass(frozen=True)
 class FillEvent:
+    """One execution. Fills of the owner's manual orders arrive too (with their raw ref
+    and kind "entry"): consumers must check ``is_agent_ref(order_ref)`` before acting."""
+
     order_ref: str
     ib_order_id: int
     qty: float  # shares/contracts in this fill
@@ -67,7 +94,8 @@ class FillEvent:
 
 @dataclass(frozen=True)
 class OrderUpdate:
-    """An order status change (IB ``orderStatusEvent``)."""
+    """An order status change (IB ``orderStatusEvent``). Includes the owner's manual
+    orders: consumers must check ``is_agent_ref(order_ref)`` before acting."""
 
     order_ref: str
     ib_order_id: int
@@ -129,7 +157,8 @@ DisconnectCallback = Callable[[], Awaitable[None]]
 @runtime_checkable
 class Broker(Protocol):
     async def connect(self) -> str:
-        """Connect, check the account against the mandate, return the account ID."""
+        """Connect, check the account against the mandate, return the account ID.
+        Not idempotent: call only when disconnected (after a disconnect, to reconnect)."""
         ...
 
     async def disconnect(self) -> None: ...
@@ -162,7 +191,16 @@ class Broker(Protocol):
         ...
 
     async def place_exit(self, p: Proposal) -> list[int]:
-        """Limit exit; cancels (exit/expiry_close) or shrinks (trim) the working stop first."""
+        """DAY limit exit (exit/trim/expiry_close). With a working agent stop: confirmed
+        cancel, then stop + exit in one OCA group; returns [exit_id, new_stop_id].
+        Without one: returns [exit_id]. Raises ExitAborted (nothing sent) if the stop's
+        cancel is not confirmed or the stop has a fill. See module docstring."""
+        ...
+
+    async def place_stop(self, entry_order_ref: str, instrument: Instrument, qty: int,
+                         stop_price: float) -> int:
+        """GTC stop (ref ``<entry_order_ref>:stop``) on the opposite side of the held
+        position, e.g. to re-arm protection after a partly filled entry is cancelled."""
         ...
 
     async def cancel(self, ib_order_id: int) -> None: ...
