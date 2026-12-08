@@ -204,6 +204,29 @@ async def test_api_errors_return_none(store, err):
                                           effort="low") is None
 
 
+async def test_api_error_log_includes_the_api_message(store, caplog):
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    msg = "Your credit balance is too low to access the Anthropic API."
+    err = anthropic.BadRequestError(msg, response=httpx.Response(400, request=req),
+                                    body=None)
+    with caplog.at_level("WARNING", logger="pm_agent.brain.client"):
+        await llm_with(store, FakeClient(err)).parse(
+            system="S", user="{}", schema=ThesisMemo, effort="low")
+    assert msg in caplog.text
+
+
+async def test_api_error_log_message_is_one_bounded_line(store, caplog):
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    err = anthropic.BadRequestError("x" * 2000 + "\nsecond line",
+                                    response=httpx.Response(400, request=req), body=None)
+    with caplog.at_level("WARNING", logger="pm_agent.brain.client"):
+        await llm_with(store, FakeClient(err)).parse(
+            system="S", user="{}", schema=ThesisMemo, effort="low")
+    (rec,) = [r for r in caplog.records if r.name == "pm_agent.brain.client"]
+    line = rec.getMessage()
+    assert "\n" not in line and len(line) < 600
+
+
 async def test_validation_error_returns_none(store):
     from pydantic import ValidationError
     try:

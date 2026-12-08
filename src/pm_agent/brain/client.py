@@ -136,5 +136,7 @@ class ClaudeLLM:
     @staticmethod
     def _api_error(kind: str, schema: type, e: Exception) -> None:
         rid = getattr(e, "request_id", None)  # APIStatusError only; None on connection
-        log.warning("llm: %s for %s: %s request_id=%s", kind, schema.__name__,
-                    type(e).__name__, rid)
+        # The API's own message says why (e.g. "credit balance is too low"); one line, capped.
+        msg = " ".join(str(getattr(e, "message", "") or e).split())[:300]
+        log.warning("llm: %s for %s: %s: %s request_id=%s", kind, schema.__name__,
+                    type(e).__name__, msg, rid)
