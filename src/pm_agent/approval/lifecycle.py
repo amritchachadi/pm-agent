@@ -18,7 +18,7 @@ from typing import Literal, Protocol
 from pm_agent.broker.base import Broker
 from pm_agent.config import Settings
 from pm_agent.models import Portfolio, Proposal
-from pm_agent.risk.limits import check_limits
+from pm_agent.risk.limits import Liquidity, check_limits
 from pm_agent.store import Store
 
 log = logging.getLogger(__name__)
@@ -158,8 +158,10 @@ class Approvals:
     async def _approve(self, p: Proposal) -> tuple[Outcome, str]:
         limits, mandate = self._settings.limits, self._settings.mandate
         try:
-            # Quote last, so slow liquidity/portfolio reads cannot age it.
-            liquidity = await self._broker.liquidity(p.instrument)
+            # Quote last, so slow liquidity/portfolio reads cannot age it. Liquidity is an
+            # entry limit only: an exit must never be blocked by its fetch failing.
+            liquidity = (await self._broker.liquidity(p.instrument) if p.kind == "entry"
+                         else Liquidity(adv=None, spread_pct=None, open_interest=None))
             pf = await self._portfolio_fn()
             quote = await self._broker.quote(p.instrument)
         except Exception as e:

@@ -78,6 +78,7 @@ from pm_agent.broker.base import (
 )
 from pm_agent.config import Settings
 from pm_agent.models import Instrument, Position, Proposal, ProposalState
+from pm_agent.risk.limits import option_expiry
 from pm_agent.scheduler import sessions_left
 from pm_agent.store import Store
 
@@ -112,10 +113,7 @@ def _sessions_left(today: date, expiry: date) -> int:
     return sessions_left(today, expiry)
 
 
-def _expiry(inst: Instrument) -> date | None:
-    if inst.legs:
-        return min(leg.expiry for leg in inst.legs)
-    return inst.expiry
+_expiry = option_expiry
 
 
 def _broker_held(inst: Instrument, positions: list[Position]) -> int:

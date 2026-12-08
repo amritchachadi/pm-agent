@@ -340,3 +340,37 @@ async def test_on_approved_runs_in_background(env):
     gate.set()
     await env.ap.drain()
     assert env.approved == [p.id]
+
+
+# --- final review fixes -------------------------------------------------------------------
+
+async def test_requoted_entry_with_stop_above_new_limit_is_blocked(env):
+    """I5: the price fell through the memo's stop: the requote keeps stop 95 with a new
+    limit of 94.50. Approving it would buy with the stop already triggered."""
+    p = stock_prop()
+    await env.ap.submit(p)
+    env.quote(STK, 94.45, 94.55)
+    assert await env.ap.on_decision(p.id, True, OWNER) == "requoted"
+    (new,) = env.store.list_proposals({"pending"})
+    assert new.limit_price == pytest.approx(94.50) and new.stop_price == 95.0
+    assert await env.ap.on_decision(new.id, True, OWNER) == "blocked"
+    assert "must be below the limit" in env.store.get_proposal(new.id).block_reason
+    await env.ap.drain()
+    assert env.approved == []
+
+
+async def test_exit_approval_never_fetches_liquidity(env):
+    """M4: an exit must not be blocked because the liquidity read failed."""
+    env.pf = portfolio([Position(instrument=STK, qty=5, avg_cost=90, market_value_usd=500,
+                                 risk_usd=25)])
+
+    async def broken(inst):
+        raise TimeoutError("liquidity")
+
+    env.broker.liquidity = broken  # type: ignore[method-assign]
+    x = stock_prop(kind="exit", side="SELL", stop_price=None)
+    await env.ap.submit(x)
+    assert await env.ap.on_decision(x.id, True, OWNER) == "approved"
+    e = stock_prop()  # an entry still needs it: fails closed
+    await env.ap.submit(e)
+    assert await env.ap.on_decision(e.id, True, OWNER) == "blocked"

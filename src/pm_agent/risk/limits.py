@@ -6,12 +6,13 @@ reason is returned (not just the first); reasons are shown to the owner.
 
 import math
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple
 
 from pm_agent.config import Limits, Mandate
-from pm_agent.models import Portfolio, Position, Proposal, Quote
+from pm_agent.models import Instrument, Portfolio, Position, Proposal, Quote
+from pm_agent.scheduler import NY, sessions_left
 
 _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
 _MAX_FUTURE_S = 5
@@ -58,6 +59,33 @@ def trading_halted(pf: Portfolio, limits: Limits) -> str | None:
             f"drawdown {dd:.2f}% from high-water mark reached the "
             f"-{limits.drawdown_halt_pct:g}% halt; no new entries until /resume"
         )
+    return None
+
+
+def option_expiry(inst: Instrument) -> date | None:
+    """Earliest expiry of an option instrument (its legs', else its own)."""
+    if inst.legs:
+        return min(leg.expiry for leg in inst.legs)
+    return inst.expiry
+
+
+def expiry_reason(inst: Instrument, now: datetime, mandate: Mandate) -> str | None:
+    """Why an option entry on ``inst`` is too close to expiry, else None (fail closed).
+    Within ``expiry_propose_days`` NYSE sessions the executor's expiry sweep would close
+    it at once (and force it within ``expiry_force_days``)."""
+    exp = option_expiry(inst)
+    if exp is None:
+        return "option expiry unknown; cannot check it is far enough out"
+    try:
+        today = now.astimezone(NY).date()
+        if (exp - today).days > 2 * mandate.expiry_propose_days + 14:
+            return None  # surely more sessions than the window: skip the count
+        left = sessions_left(today, exp)
+    except Exception as e:  # noqa: BLE001 - a limit that cannot be checked blocks
+        return f"could not count sessions to expiry {exp} ({type(e).__name__})"
+    if left <= mandate.expiry_propose_days:
+        return (f"too close to expiry: {left} NYSE session(s) to {exp}, need more than "
+                f"{mandate.expiry_propose_days}")
     return None
 
 
@@ -167,6 +195,15 @@ def check_limits(
         reasons.append("proposal price, stop, exposure or max loss is not a valid amount")
     if inst.kind in {"STK", "FUT"} and p.stop_price is None:
         reasons.append(f"{inst.kind} entries require a stop price")
+    elif inst.kind in {"STK", "FUT"} and finite:
+        # The stop must be on the losing side of the limit: at or through it, it fires
+        # at once (a requote can move the limit past the memo's stop).
+        stop, limit = p.stop_price, p.limit_price
+        if p.side == "BUY" and not (0 < stop < limit):  # type: ignore[operator]
+            reasons.append(f"stop {stop:g} must be below the limit {limit:g} "
+                           "(and above 0) for a BUY")
+        elif p.side == "SELL" and not (stop > limit):  # type: ignore[operator]
+            reasons.append(f"stop {stop:g} must be above the limit {limit:g} for a SELL")
     credit_ok = _is_credit_spread(p) and limits.allow_credit_spreads
     if finite and p.limit_price <= 0 and not credit_ok:
         reasons.append("limit price must be positive")
@@ -227,6 +264,9 @@ def check_limits(
 
     if inst.kind in _OPTION_KINDS:
         _check_option(p, mid, limits, reasons)
+        why = expiry_reason(inst, now, mandate)
+        if why:
+            reasons.append(why)
 
     if inst.kind == "STK":
         adv = liquidity.adv

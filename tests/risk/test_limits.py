@@ -2,6 +2,8 @@ import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from pm_agent.config import Limits, Mandate
 from pm_agent.models import Instrument, OptionLeg, Portfolio, Position, Proposal, Quote
 from pm_agent.risk.limits import Liquidity, check_limits, load_us_etfs, trading_halted
@@ -491,3 +493,70 @@ def test_pending_position_still_counts_for_entry_budgets():
     book = pf(positions=[*others, pending_pos(1)])
     res = run(p=prop(inst=Instrument(kind="STK", symbol="MSFT")), portfolio=book)
     assert not res.ok and has(res, "open positions")
+
+
+# --- final review fixes -------------------------------------------------------------------
+
+NEAR = date(2026, 12, 11)  # 3 NYSE sessions after 2026-12-08: inside the 5-session window
+EDGE = date(2026, 12, 15)  # exactly 5 sessions: still too close
+CLEAR = date(2026, 12, 16)  # 6 sessions: allowed
+
+
+def opt_on(expiry, kind="OPT"):
+    if kind == "SPREAD":
+        return Instrument(kind="SPREAD", symbol="AAPL", multiplier=100,
+                          legs=(OptionLeg(right="C", strike=100, expiry=expiry, ratio=1),
+                                OptionLeg(right="C", strike=110, expiry=expiry, ratio=-1)))
+    exchange = "SMART" if kind == "OPT" else "CME"
+    return Instrument(kind=kind, symbol="AAPL", multiplier=100, exchange=exchange,
+                      legs=(OptionLeg(right="C", strike=100, expiry=expiry, ratio=1),))
+
+
+@pytest.mark.parametrize("kind", ["OPT", "FOP", "SPREAD"])
+@pytest.mark.parametrize("expiry", [NEAR, EDGE, date(2026, 12, 8)])
+def test_option_entry_too_close_to_expiry_blocks(kind, expiry):
+    """I4: within expiry_propose_days sessions the position would be expiry-closed at
+    once; the LLM picks contracts, so the code enforces the floor (fail closed)."""
+    res = run(p=prop(inst=opt_on(expiry, kind), max_loss=1000.0, exposure=1000.0))
+    assert not res.ok and has(res, "too close to expiry")
+
+
+def test_option_entry_past_the_expiry_window_is_not_blocked_for_it():
+    res = run(p=prop(inst=opt_on(CLEAR), max_loss=1000.0, exposure=1000.0))
+    assert not has(res, "too close to expiry")
+
+
+def test_option_entry_without_any_expiry_blocks():
+    no_exp = Instrument(kind="FOP", symbol="MES", multiplier=5, exchange="CME")
+    res = run(p=prop(inst=no_exp, max_loss=1000.0, exposure=1000.0))
+    assert not res.ok and has(res, "expiry")
+
+
+def test_expiry_close_of_near_option_is_never_blocked_for_expiry():
+    inst = opt_on(NEAR)
+    held = pf([pos(inst=inst, qty=2, mv=400.0, risk=400.0)], nav=50000, sod=50000, hwm=50000)
+    p = prop(inst=inst, kind="expiry_close", side="SELL", qty=2, limit=2.0)
+    res = run(p=p, portfolio=held)
+    assert res.ok, res.reasons
+
+
+@pytest.mark.parametrize("stop", [100.0, 100.5, 0.0, -1.0])
+def test_buy_stock_entry_needs_stop_below_limit(stop):
+    """I5: a stop at/above the limit (e.g. after a requote moved the limit below the
+    memo's stop) would trigger at once; abs(limit - stop) hid it."""
+    p = prop().model_copy(update={"stop_price": stop})
+    res = run(p=p)
+    assert not res.ok and has(res, "stop")
+
+
+def test_buy_future_entry_needs_stop_below_limit():
+    p = prop(inst=MES, limit=5000.0, qty=1, max_loss=10.0, exposure=10.0)
+    p = p.model_copy(update={"stop_price": 5001.0})
+    res = run(p=p, limits=Limits(futures_enabled=True, futures_min_nav_usd=0))
+    assert has(res, "stop 5001 must be below the limit")
+
+
+def test_sell_entry_needs_stop_above_limit():
+    p = prop(side="SELL").model_copy(update={"stop_price": 95.0})
+    res = run(p=p, mandate=Mandate(long_only_stocks=False))
+    assert not res.ok and has(res, "must be above the limit")

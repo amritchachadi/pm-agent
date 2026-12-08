@@ -64,7 +64,9 @@ share you expect to pay; it is re-checked against the live quote, so make it rea
 stop = the UNDERLYING price at which the thesis is invalidated (used for reviews only, \
 never sent as an order). target = the UNDERLYING target price.
 - option_legs: for options, every leg with right, strike, expiry and ratio (+1 long, \
--1 short); spreads have exactly one long and one short leg of the same right and expiry.
+-1 short); spreads have exactly one long and one short leg of the same right and expiry. \
+Pick an expiry that fits the horizon, counted from context.today; contracts expiring \
+within about a week (5 NYSE sessions) are rejected by the hard limits.
 - target: where you take the trade off (see price fields above). Reward to risk \
 below 2:1 needs a reason.
 - confidence: low, medium or high. Default to medium or lower; high needs a dated \

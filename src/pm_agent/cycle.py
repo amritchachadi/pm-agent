@@ -52,7 +52,13 @@ from pm_agent.models import (
     RegimeView,
     ThesisMemo,
 )
-from pm_agent.risk.limits import Liquidity, check_limits, load_us_etfs, trading_halted
+from pm_agent.risk.limits import (
+    Liquidity,
+    check_limits,
+    expiry_reason,
+    load_us_etfs,
+    trading_halted,
+)
 from pm_agent.risk.sizing import size_trade
 from pm_agent.screens.momentum import ScreenHit, atr_simple, screen
 from pm_agent.store import Store
@@ -360,7 +366,8 @@ class PMCycle:
             df = bars.get(sym)
             atr = (_finite(atr_simple(df)) if df is not None and len(df) > 20 else None)
             last = float(df["close"].iloc[-1]) if df is not None and len(df) else None
-            ctx = {"regime": view, "source": source, "last_close": last, "atr20": atr,
+            ctx = {"today": today.isoformat(), "regime": view, "source": source,
+                   "last_close": last, "atr20": atr,
                    "earnings_date": backdrop.earnings.get(sym), "held_symbols": held,
                    "unfilled_entries": unfilled}
             memo = await pm.thesis(self._llm, idea, ctx, futures_enabled=fe)
@@ -431,6 +438,11 @@ class PMCycle:
     async def _prepare(self, c: Candidate, pf: Portfolio) -> Proposal | tuple[str, str]:
         """A proposal ready to submit, or ``(stage, reason)`` for a drop."""
         s, inst, memo = self._settings, c.instrument, c.memo
+        if inst.kind in _OPTION_KINDS:
+            # The LLM picks the contract: never one the expiry sweep would close at once.
+            why = expiry_reason(inst, self._clock(), s.mandate)
+            if why:
+                return "expiry", why
         quote = await self._broker.quote(inst)
         limit, stop = memo.entry, memo.stop
         if inst.kind in _OPTION_KINDS:

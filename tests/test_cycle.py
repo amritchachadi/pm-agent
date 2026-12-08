@@ -643,3 +643,31 @@ async def test_morning_thesis_sees_unfilled_entries_separately(tmp_path):
     ctx = e.llm.of(ThesisMemo)[0]["context"]
     assert "ZZZ" not in ctx["held_symbols"]
     assert ctx["unfilled_entries"] == ["ZZZ"]
+
+
+# ---------- final review fixes ----------
+
+async def test_near_expiry_option_candidate_dropped(tmp_path):
+    """I4: an LLM-picked contract within expiry_propose_days sessions is dropped before
+    the risk officer (it would be expiry-closed at once)."""
+    near = OptionLeg(right="C", strike=100, expiry=date(2026, 12, 11), ratio=1)  # 3 sessions
+    near_opt = Instrument(kind="OPT", symbol="AAPL", multiplier=100, legs=(near,))
+    llm = FakeLLM(regime=RISK_ON,
+                  thesis=thesis_by_idea(lambda s: call_memo(s, option_legs=[near])),
+                  risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAPL",), universe=(), llm=llm)
+    e.broker.set_quote(near_opt, bid=0.39, ask=0.41, last=0.40, ts=NOW)
+    e.broker.set_liquidity(near_opt, GOOD_OPT_LIQ)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert e.submitted() == []
+    (d,) = [d for d in e.dropped() if d["symbol"] == "AAPL"]
+    assert d["stage"] == "expiry" and "too close to expiry" in d["reason"]
+    assert llm.of(RiskVerdict) == []
+
+
+async def test_thesis_prompt_gets_todays_date(env):
+    """I4: the LLM picks option expiries, so it must know today's date."""
+    await env.cycle.morning()
+    ctxs = [u["context"] for u in env.llm.of(ThesisMemo)]
+    assert ctxs and all(c["today"] == TODAY.isoformat() for c in ctxs)
