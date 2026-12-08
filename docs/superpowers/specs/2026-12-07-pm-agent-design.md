@@ -174,9 +174,11 @@ tests/         unit tests (risk, sizing, lifecycle) + paper-account integration 
 **Key choices**
 - Python 3.12+, `uv`, `ib_async`, `anthropic`, `python-telegram-bot`, `exchange_calendars`,
   `pandas`, `pydantic` (config + LLM output schemas), SQLite via `sqlite3`/`sqlmodel`.
-- LLM: Claude via Anthropic API. `claude-opus-5-5` for thesis memos and risk officer;
-  `claude-sonnet-5-5` for regime, reviews, journal. Structured JSON output validated by
-  pydantic; invalid output ⇒ idea dropped, logged.
+- LLM: Claude via Anthropic API, `claude-opus-5-5` for every call; cost is tuned with
+  `output_config.effort` (`high` for thesis memos and risk officer, `low` for regime,
+  reviews, journal). Switching routine calls to a cheaper model is the owner's call.
+  Structured output via `messages.parse` + pydantic; server-side refusal fallback on;
+  invalid output or a final refusal ⇒ idea dropped, logged.
 - **Data source for v1: IBKR only** (quotes, bars, indices such as VIX/TNX, IBKR news
   headlines where subscribed). Economic and earnings calendars: builder picks a free
   source (see §11).
