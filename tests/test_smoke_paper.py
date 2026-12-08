@@ -1,0 +1,282 @@
+"""Safety logic of ``scripts/smoke_paper.py`` against FakeBroker and a fake notifier.
+
+The script itself is never run here (it needs a real IB Gateway and Telegram bot); these
+tests import its module and drive ``run_smoke`` with test doubles.
+"""
+
+import asyncio
+import importlib.util
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from pm_agent.config import Limits, Mandate, Schedule, Settings
+from pm_agent.models import Instrument, Proposal, Quote
+from tests.fakes import FakeBroker
+
+_PATH = Path(__file__).resolve().parents[1] / "scripts" / "smoke_paper.py"
+_spec = importlib.util.spec_from_file_location("smoke_paper", _PATH)
+smoke = importlib.util.module_from_spec(_spec)  # type: ignore[arg-type]
+_spec.loader.exec_module(smoke)  # type: ignore[union-attr]
+
+AAPL = Instrument(kind="STK", symbol="AAPL")
+OWNER = 4242
+
+
+def settings(mode: str = "paper") -> Settings:
+    return Settings(mandate=Mandate(mode=mode), limits=Limits(), schedule=Schedule(),
+                    watchlist=[])
+
+
+def broker(account: str = "DU123") -> FakeBroker:
+    fb = FakeBroker(account=account, nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    return fb
+
+
+class FakeNotifier:
+    """Answers each proposal with ``decision`` (True approve, False reject, None never)."""
+
+    def __init__(self, decision: bool | None) -> None:
+        self.decision = decision
+        self.started = self.stopped = False
+        self.proposals: list[Proposal] = []
+        self.texts: list[str] = []
+        self.outcomes: list[str] = []
+        self.gate = None
+
+    def attach(self, gate) -> None:
+        self.gate = gate
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+    async def send(self, text: str) -> None:
+        self.texts.append(text)
+
+    async def send_proposal(self, p: Proposal) -> None:
+        self.proposals.append(p)
+        if self.decision is not None:
+            async def tap() -> None:
+                self.outcomes.append(await self.gate.on_decision(p.id, self.decision, OWNER))
+            asyncio.get_running_loop().create_task(tap())
+
+
+async def run(fb, note, mode="paper", **kw):
+    out: list[str] = []
+    kw.setdefault("timeout_s", 1.0)
+    code = await smoke.run_smoke(settings(mode), fb, note, owner_chat_id=OWNER,
+                                 out=out.append, poll_s=0.001, wait_s=0.2, **kw)
+    return code, "\n".join(out)
+
+
+# -- refusals ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["dry_run", "live"])
+async def test_refuses_non_paper_mode_before_connecting(mode):
+    fb, note = broker(), FakeNotifier(True)
+    code, out = await run(fb, note, mode=mode)
+    assert code == smoke.EXIT_REFUSED
+    assert "paper" in out and "SMOKE OK" not in out
+    assert not fb.connected and not note.started
+    assert fb.placed_entries == []
+
+
+@pytest.mark.parametrize("account", ["U1234567", "", "du123"])
+async def test_refuses_non_DU_account_and_disconnects(account):
+    fb, note = broker(account), FakeNotifier(True)
+    code, out = await run(fb, note)
+    assert code == smoke.EXIT_REFUSED
+    assert "DU" in out and "SMOKE OK" not in out
+    assert not fb.connected
+    assert note.proposals == [] and fb.placed_entries == []
+
+
+def test_check_mode_and_account_helpers():
+    smoke.check_mode(settings("paper"))
+    for mode in ("dry_run", "live"):
+        with pytest.raises(smoke.SmokeRefused):
+            smoke.check_mode(settings(mode))
+    smoke.check_account("DU999")
+    with pytest.raises(smoke.SmokeRefused):
+        smoke.check_account("U999")
+
+
+# -- far-away limit ------------------------------------------------------------------------
+
+def q(bid=None, ask=None, last=None) -> Quote:
+    return Quote(bid=bid, ask=ask, last=last, ts=datetime.now(UTC))
+
+
+def test_far_limit_is_half_the_last_rounded_down_to_the_tick():
+    assert smoke.far_limit(q(200.0, 200.1, 200.05)) == 100.02  # 100.025 -> down
+    assert smoke.far_limit(q(last=123.45)) == 61.72
+    assert smoke.far_limit(q(last=0.03)) == 0.01  # never below one tick
+
+
+def test_far_limit_falls_back_to_mid_then_bid():
+    assert smoke.far_limit(q(99.0, 101.0, float("nan"))) == 50.0
+    assert smoke.far_limit(q(bid=80.0, last=None)) == 40.0
+
+
+def test_far_limit_without_any_price_raises():
+    with pytest.raises(smoke.SmokeError):
+        smoke.far_limit(q(float("nan"), None, float("nan")))
+
+
+def test_smoke_proposal_is_clearly_marked_and_far_from_market():
+    p = smoke.smoke_proposal(100.02, datetime.now(UTC))
+    assert p.id.startswith("SMOKE-") and p.order_ref.startswith("pm-SMOKE-")
+    assert (p.kind, p.side, p.qty, p.instrument) == ("entry", "BUY", 1, AAPL)
+    assert p.stop_price is None  # one plain limit order: no bracket child to clean up
+    assert p.limit_price == 100.02
+
+
+# -- approve / reject / timeout ------------------------------------------------------------
+
+async def test_approve_places_far_limit_then_cancels_and_prints_smoke_ok():
+    fb, note = broker(), FakeNotifier(True)
+    code, out = await run(fb, note)
+    assert code == 0
+    assert out.rstrip().endswith("SMOKE OK")
+    assert "DU123" in out and "5,000.00" in out and "AAPL" in out
+    (placed,) = fb.placed_entries
+    assert placed.id.startswith("SMOKE-") and placed.qty == 1 and placed.side == "BUY"
+    assert placed.limit_price == 100.0  # 200.01 * 0.5 rounded down to the cent
+    assert fb.cancelled == [1]
+    assert await fb.open_orders() == []
+    assert note.outcomes == ["approved"]
+    assert note.started and note.stopped and not fb.connected
+
+
+@pytest.mark.parametrize("decision", [False, None])
+async def test_reject_or_timeout_places_nothing(decision):
+    fb, note = broker(), FakeNotifier(decision)
+    code, out = await run(fb, note, timeout_s=0.05)
+    assert code == smoke.EXIT_NOT_APPROVED
+    assert "SMOKE OK" not in out and "nothing was placed" in out
+    assert fb.placed_entries == [] and fb.cancelled == []
+    assert len(note.proposals) == 1
+    assert note.stopped and not fb.connected
+
+
+async def test_late_approval_after_timeout_is_ignored():
+    fb, note = broker(), FakeNotifier(None)
+    code, _ = await run(fb, note, timeout_s=0.01)
+    assert code == smoke.EXIT_NOT_APPROVED
+    assert await note.gate.on_decision(note.proposals[0].id, True, OWNER) == "expired"
+    assert fb.placed_entries == []
+
+
+async def test_gate_ignores_other_ids_and_second_taps():
+    gate = smoke.DecisionGate("SMOKE-abc", datetime.now(UTC))
+    assert await gate.on_decision("other", True, OWNER) == "ignored"
+    assert await gate.on_decision("SMOKE-abc", False, OWNER) == "rejected"
+    assert await gate.on_decision("SMOKE-abc", True, OWNER) == "ignored"
+    assert await gate.wait(1.0) is False
+
+
+# -- cleanup -------------------------------------------------------------------------------
+
+class BreaksAfterPlace(FakeBroker):
+    """open_orders raises once, right after the entry is placed."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.armed = True
+
+    async def open_orders(self):
+        if self.placed_entries and self.armed:
+            self.armed = False
+            raise ConnectionError("gateway hiccup")
+        return await super().open_orders()
+
+
+async def test_exception_after_place_still_cancels_the_order():
+    fb = BreaksAfterPlace(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    note = FakeNotifier(True)
+    code, out = await run(fb, note)
+    assert code == smoke.EXIT_FAILED
+    assert "SMOKE OK" not in out and "ConnectionError" in out
+    assert fb.cancelled == [1] and await fb.open_orders() == []
+    assert note.stopped and not fb.connected
+
+
+class Hangs(FakeBroker):
+    """After the entry is placed, open_orders never returns (until cancelled)."""
+
+    def __init__(self, *a, **kw) -> None:
+        super().__init__(*a, **kw)
+        self.hang = asyncio.Event()
+
+    async def open_orders(self):
+        if self.placed_entries and not self.hang.is_set():
+            self.hang.set()
+            await asyncio.Event().wait()
+        return await super().open_orders()
+
+
+async def test_ctrl_c_while_order_is_resting_cancels_it():
+    fb = Hangs(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    note = FakeNotifier(True)
+    task = asyncio.create_task(smoke.run_smoke(settings(), fb, note, owner_chat_id=OWNER,
+                                               out=lambda s: None, poll_s=0.001,
+                                               wait_s=0.2, timeout_s=1.0))
+    await asyncio.wait_for(fb.hang.wait(), 1.0)
+    task.cancel()  # what asyncio.run does on Ctrl-C
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fb.cancelled == [1] and await fb.open_orders() == []
+    assert note.stopped and not fb.connected
+
+
+class PlaceRaisesAfterSending(FakeBroker):
+    """place_entry sends the order, then raises: the id is never returned."""
+
+    async def place_entry(self, p):
+        await super().place_entry(p)
+        raise TimeoutError("lost the reply")
+
+
+async def test_order_placed_but_id_unknown_is_found_by_ref_and_cancelled():
+    fb = PlaceRaisesAfterSending(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    note = FakeNotifier(True)
+    code, _ = await run(fb, note)
+    assert code == smoke.EXIT_FAILED
+    assert fb.cancelled == [1] and await fb.open_orders() == []
+
+
+async def test_cleanup_never_touches_other_orders():
+    from pm_agent.broker.base import OpenOrder
+    fb, note = broker(), FakeNotifier(True)
+    fb.add_open_order(OpenOrder(order_ref="pm-agentlot", ib_order_id=50, instrument=AAPL,
+                                side="SELL", qty=5, filled=0, kind="stop", price=150.0))
+    code, _ = await run(fb, note)
+    assert code == 0
+    assert 50 not in fb.cancelled
+    assert [o.ib_order_id for o in await fb.open_orders()] == [50]
+
+
+async def test_order_that_never_shows_as_working_fails_and_is_cleaned_up():
+    class Invisible(FakeBroker):
+        async def open_orders(self):
+            orders = await super().open_orders()
+            # hidden from the "working" check, but cleanup still cancels by id
+            return [] if not self.cancelled and self.placed_entries and self.hide else orders
+
+        hide = True
+
+    fb = Invisible(account="DU123", nav=5_000.0)
+    fb.set_quote(AAPL, bid=199.98, ask=200.02, last=200.01)
+    note = FakeNotifier(True)
+    code, out = await run(fb, note)
+    assert code == smoke.EXIT_FAILED
+    assert "not seen as working" in out
+    assert fb.cancelled == [1]
