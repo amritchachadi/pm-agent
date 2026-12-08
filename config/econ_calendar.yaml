@@ -1,0 +1,69 @@
+# Hand-maintained macro calendar: the owner MUST maintain and verify this file.
+# FOMC dates are the Fed's published schedule as I recall it; CPI and NFP dates are
+# best-effort estimates (NFP = usual first-Friday rule, CPI = typical mid-month release)
+# and must be checked against BLS.gov. The agent only reads today and the next 2 days.
+# Format: list of {date: YYYY-MM-DD, event: text}.
+- {date: 2026-01-09, event: NFP}
+- {date: 2026-01-13, event: CPI}
+- {date: 2026-01-28, event: FOMC decision}
+- {date: 2026-02-06, event: NFP}
+- {date: 2026-02-11, event: CPI}
+- {date: 2026-03-06, event: NFP}
+- {date: 2026-03-11, event: CPI}
+- {date: 2026-03-18, event: FOMC decision}
+- {date: 2026-04-03, event: NFP}
+- {date: 2026-04-10, event: CPI}
+- {date: 2026-04-29, event: FOMC decision}
+- {date: 2026-05-08, event: NFP}
+- {date: 2026-05-12, event: CPI}
+- {date: 2026-06-05, event: NFP}
+- {date: 2026-06-10, event: CPI}
+- {date: 2026-06-17, event: FOMC decision}
+- {date: 2026-07-02, event: NFP}
+- {date: 2026-07-14, event: CPI}
+- {date: 2026-07-29, event: FOMC decision}
+- {date: 2026-08-07, event: NFP}
+- {date: 2026-08-12, event: CPI}
+- {date: 2026-09-04, event: NFP}
+- {date: 2026-09-11, event: CPI}
+- {date: 2026-09-16, event: FOMC decision}
+- {date: 2026-10-02, event: NFP}
+- {date: 2026-10-14, event: CPI}
+- {date: 2026-10-28, event: FOMC decision}
+- {date: 2026-11-06, event: NFP}
+- {date: 2026-11-10, event: CPI}
+- {date: 2026-12-04, event: NFP}
+- {date: 2026-12-09, event: FOMC decision}
+- {date: 2026-12-10, event: CPI}
+- {date: 2027-01-08, event: NFP}
+- {date: 2027-01-13, event: CPI}
+- {date: 2027-01-27, event: FOMC decision}
+- {date: 2027-02-05, event: NFP}
+- {date: 2027-02-10, event: CPI}
+- {date: 2027-03-05, event: NFP}
+- {date: 2027-03-10, event: CPI}
+- {date: 2027-03-17, event: FOMC decision}
+- {date: 2027-04-02, event: NFP}
+- {date: 2027-04-13, event: CPI}
+- {date: 2027-04-28, event: FOMC decision}
+- {date: 2027-05-07, event: NFP}
+- {date: 2027-05-12, event: CPI}
+- {date: 2027-06-04, event: NFP}
+- {date: 2027-06-10, event: CPI}
+- {date: 2027-06-16, event: FOMC decision}
+- {date: 2027-07-02, event: NFP}
+- {date: 2027-07-14, event: CPI}
+- {date: 2027-07-28, event: FOMC decision}
+- {date: 2027-08-06, event: NFP}
+- {date: 2027-08-11, event: CPI}
+- {date: 2027-09-03, event: NFP}
+- {date: 2027-09-14, event: CPI}
+- {date: 2027-09-15, event: FOMC decision}
+- {date: 2027-10-01, event: NFP}
+- {date: 2027-10-13, event: CPI}
+- {date: 2027-10-27, event: FOMC decision}
+- {date: 2027-11-05, event: NFP}
+- {date: 2027-11-10, event: CPI}
+- {date: 2027-12-03, event: NFP}
+- {date: 2027-12-08, event: FOMC decision}
+- {date: 2027-12-10, event: CPI}

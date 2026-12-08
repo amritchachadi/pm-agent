@@ -28,7 +28,7 @@ import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 from ib_async import (
@@ -40,6 +40,7 @@ from ib_async import (
     Forex,
     Future,
     FuturesOption,
+    Index,
     LimitOrder,
     Option,
     Order,
@@ -284,6 +285,10 @@ def ticker_to_quote(t: Ticker, now: datetime | None = None) -> Quote:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=UTC)
     return Quote(bid=_price(t.bid), ask=_price(t.ask), last=_price(t.last), ts=ts)
+
+
+# Exchange of index contracts read via ``bars(kind="IND")``; others default to CBOE.
+INDEX_EXCHANGES = {"DXY": "NYBOT"}
 
 
 def bars_to_frame(bars: Iterable[Any]) -> pd.DataFrame:
@@ -599,9 +604,15 @@ class IBBroker:
         (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(c), _REQ_TIMEOUT_S)
         return ticker_to_quote(t)
 
-    async def bars(self, symbol: str, days: int) -> pd.DataFrame:
-        """Last ``days`` daily TRADES bars (RTH). ``days`` counts bars (trading days)."""
-        c = await self._qualify(Stock(symbol, "SMART", "USD"))
+    async def bars(self, symbol: str, days: int,
+                   kind: Literal["STK", "IND"] = "STK") -> pd.DataFrame:
+        """Last ``days`` daily TRADES bars (RTH). ``days`` counts bars (trading days).
+        ``kind="IND"`` reads an index (exchange from ``INDEX_EXCHANGES``, default CBOE)."""
+        if kind == "IND":
+            c = await self._qualify(
+                Index(symbol, INDEX_EXCHANGES.get(symbol, "CBOE"), "USD"))
+        else:
+            c = await self._qualify(Stock(symbol, "SMART", "USD"))
         cal = math.ceil(days * 365 / 250) + 10
         duration = f"{cal} D" if cal <= 365 else f"{math.ceil(cal / 365)} Y"
         bars = await self._ib.reqHistoricalDataAsync(

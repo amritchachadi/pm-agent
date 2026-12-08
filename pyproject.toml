@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.18.0",
     "exchange-calendars>=4.13.4",
+    "httpx>=0.28.1",
     "ib-async>=3.1.0",
     "pandas>=3.1.2",
     "pydantic>=2.14.4",

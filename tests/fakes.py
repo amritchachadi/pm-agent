@@ -5,6 +5,7 @@ Quick reference (used by Tasks 9–12)::
     fb = FakeBroker(account="DU123", nav=10_000.0, mandate=None)
     fb.set_quote(inst, bid=99.9, ask=100.1, last=100.0, ts=None)   # scriptable quotes
     fb.set_liquidity(inst, Liquidity(...)); fb.set_bars("SPY", df)
+    fb.set_index_bars("VIX", df)  # bars(sym, days, kind="IND"); unset => empty frame
     fb.add_position(Position(...))          # seed holdings (e.g. the owner's manual ones)
     fb.add_open_order(OpenOrder(...))       # seed working orders (e.g. after a "restart")
     ids = await fb.place_entry(p)           # -> [entry_id] or [entry_id, stop_id]
@@ -69,6 +70,7 @@ class FakeBroker:
         self.quotes: dict[Instrument, Quote] = {}
         self.liquidities: dict[Instrument, Liquidity] = {}
         self.bar_frames: dict[str, pd.DataFrame] = {}
+        self.index_bar_frames: dict[str, pd.DataFrame] = {}
         self._positions: dict[Instrument, Position] = {}
         self._orders: dict[int, OpenOrder] = {}
         self._from_fills: set[Instrument] = set()  # positions whose risk_usd we derive
@@ -98,6 +100,10 @@ class FakeBroker:
 
     def set_bars(self, symbol: str, df: pd.DataFrame) -> None:
         self.bar_frames[symbol] = df
+
+    def set_index_bars(self, symbol: str, df: pd.DataFrame) -> None:
+        """Scriptable index bars (``bars(symbol, days, kind="IND")``)."""
+        self.index_bar_frames[symbol] = df
 
     def add_position(self, pos: Position) -> None:
         """Seed a holding; it is returned verbatim (its risk_usd is not recomputed)."""
@@ -155,8 +161,8 @@ class FakeBroker:
         """Scripted quote, or an empty one (bid/ask None) if none was set."""
         return self.quotes.get(inst) or Quote(bid=None, ask=None, last=None, ts=datetime.now(UTC))
 
-    async def bars(self, symbol: str, days: int) -> pd.DataFrame:
-        df = self.bar_frames.get(symbol)
+    async def bars(self, symbol: str, days: int, kind: str = "STK") -> pd.DataFrame:
+        df = (self.index_bar_frames if kind == "IND" else self.bar_frames).get(symbol)
         if df is None:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"],
                                 index=pd.DatetimeIndex([]), dtype=float)

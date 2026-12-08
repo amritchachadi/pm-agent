@@ -179,8 +179,10 @@ class Broker(Protocol):
 
     async def quote(self, inst: Instrument) -> Quote: ...
 
-    async def bars(self, symbol: str, days: int) -> pd.DataFrame:
-        """Last ``days`` daily bars: columns open high low close volume, DatetimeIndex."""
+    async def bars(self, symbol: str, days: int,
+                   kind: Literal["STK", "IND"] = "STK") -> pd.DataFrame:
+        """Last ``days`` daily bars: columns open high low close volume, DatetimeIndex.
+        ``kind="IND"`` reads an index (VIX, SPX, TNX, ...) instead of a stock."""
         ...
 
     async def liquidity(self, inst: Instrument) -> Liquidity: ...
