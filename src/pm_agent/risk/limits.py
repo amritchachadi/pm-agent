@@ -73,7 +73,9 @@ def _same(pos: Position, p: Proposal) -> bool:
 
 
 def _check_closing(p: Proposal, pf: Portfolio) -> list[str]:
-    held = [pos for pos in pf.positions if pos.instrument == p.instrument]
+    # Only real holdings: a pending (unfilled entry) position cannot be sold.
+    held = [pos for pos in pf.positions
+            if pos.instrument == p.instrument and not pos.pending]
     total = sum(pos.qty for pos in held)
     if not held or not math.isfinite(total) or total == 0:
         return [f"no open position in {p.instrument.symbol} to {p.kind.replace('_', ' ')}"]

@@ -611,3 +611,35 @@ async def test_review_uses_latest_filled_entry_memo(env):
     await env.cycle.review()
     (rv,) = env.llm.of(ReviewAction)
     assert rv["memo"]["thesis"] == "filled thesis"
+
+
+async def test_exit_above_real_holding_blocked_despite_working_entry(env):
+    # agent entry for 10 working, 4 filled; broker holds the 4
+    w = entry(stk("AAA"), 10, "working")
+    env.store.save_proposal(w)
+    env.store.log_event("fill", {"id": w.id, "kind": "entry", "order": 7, "qty": 4,
+                                 "cum_qty": 4, "price": 100.0, "ts": NOW})
+    env.broker.add_position(pos(stk("AAA"), 4))
+    x = Proposal(created_at=NOW, kind="exit", instrument=stk("AAA"), side="SELL", qty=5,
+                 limit_price=100.0, stop_price=None, max_loss_usd=0.0, exposure_usd=0.0,
+                 memo=None, verdict=None, regime="neutral")
+    await env.approvals.submit(x)
+    assert await env.approvals.on_decision(x.id, True, 1) == "blocked"
+    assert "exceeds the 4 held" in env.store.get_proposal(x.id).block_reason
+
+
+async def test_synthetic_positions_marked_pending(env):
+    env.store.save_proposal(entry(stk("AAA"), 10, "approved"))
+    env.broker.add_position(pos(stk("BBB"), 3))
+    pf = await env.cycle.portfolio()
+    flags = {p.instrument.symbol: p.pending for p in pf.positions}
+    assert flags == {"AAA": True, "BBB": False}
+
+
+async def test_morning_thesis_sees_unfilled_entries_separately(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.store.save_proposal(entry(stk("ZZZ"), 10, "approved"))
+    await e.cycle.morning()
+    ctx = e.llm.of(ThesisMemo)[0]["context"]
+    assert "ZZZ" not in ctx["held_symbols"]
+    assert ctx["unfilled_entries"] == ["ZZZ"]

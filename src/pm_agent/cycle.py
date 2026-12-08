@@ -131,7 +131,8 @@ def _synthetic(p: Proposal, qty: float) -> Position:
     """The unfilled ``qty`` of agent entry ``p`` as a position (values pro rata)."""
     f = qty / p.qty if p.qty else 0.0
     return Position(instrument=p.instrument, qty=qty, avg_cost=p.limit_price,
-                    market_value_usd=p.exposure_usd * f, risk_usd=p.max_loss_usd * f)
+                    market_value_usd=p.exposure_usd * f, risk_usd=p.max_loss_usd * f,
+                    pending=True)
 
 
 def _pnl(pos: Position) -> float:
@@ -325,14 +326,16 @@ class PMCycle:
         today = self._today()
         nav = await self._broker.nav_usd()
         self._store.record_nav(today, nav)  # first record of the day is start-of-day
-        pf = await self.portfolio()
+        pf = await self._portfolio(working=False)
+        unfilled = sorted({x.instrument.symbol for x in self._working_entries()})
 
         universe = load_universe(self._cfg_dir, s.mandate.allow_us_etfs)
         watch = _dedupe([w.strip().upper() for w in s.watchlist if w.strip()])
         symbols = _dedupe(watch + universe)
         bars = await fetch_bars(self._broker, symbols, BARS_DAYS)  # once, for all uses
         held = sorted({p.instrument.symbol for p in pf.positions})
-        backdrop = await self._build_backdrop(_dedupe(symbols + held), today, bars)
+        backdrop = await self._build_backdrop(_dedupe(symbols + held + unfilled), today,
+                                              bars)
         self.backdrop = backdrop
 
         view = await pm.regime(self._llm, backdrop, self._store.latest_journal())
@@ -358,7 +361,8 @@ class PMCycle:
             atr = (_finite(atr_simple(df)) if df is not None and len(df) > 20 else None)
             last = float(df["close"].iloc[-1]) if df is not None and len(df) else None
             ctx = {"regime": view, "source": source, "last_close": last, "atr20": atr,
-                   "earnings_date": backdrop.earnings.get(sym), "held_symbols": held}
+                   "earnings_date": backdrop.earnings.get(sym), "held_symbols": held,
+                   "unfilled_entries": unfilled}
             memo = await pm.thesis(self._llm, idea, ctx, futures_enabled=fe)
             if memo is None:
                 self._drop(sym, source, "thesis",
@@ -548,7 +552,7 @@ class PMCycle:
                      max_loss_usd=0.0, exposure_usd=0.0, memo=e.memo, verdict=None,
                      regime=self.regime.regime if self.regime else e.regime)
         s = self._settings
-        res = check_limits(p, await self.portfolio(), quote, self._clock(), s.limits,
+        res = check_limits(p, await self._portfolio(working=False), quote, self._clock(), s.limits,
                            s.mandate, await self._broker.liquidity(inst),
                            us_etfs=self._us_etfs)
         if not res.ok:

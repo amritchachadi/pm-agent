@@ -461,3 +461,33 @@ def test_us_etfs_is_required():
 
     with pytest.raises(TypeError):
         check_limits(prop(), pf(), quote(), NOW, LIMITS, MANDATE, GOOD_LIQ)  # type: ignore[call-arg]
+
+
+# --- pending (synthetic unfilled-entry) positions never count as holdings to close ---
+
+
+def pending_pos(qty=10):
+    return Position(instrument=STK, qty=qty, avg_cost=100, market_value_usd=qty * 100.0,
+                    risk_usd=qty * 5.0, pending=True)
+
+
+def test_exit_blocked_when_only_pending_position():
+    p = prop(kind="exit", side="SELL", qty=1)
+    res = run(p=p, portfolio=pf(positions=[pending_pos(10)]))
+    assert not res.ok and has(res, "no open position")
+
+
+def test_exit_sized_against_real_holding_only():
+    book = pf(positions=[pending_pos(10), pos(qty=4, mv=400.0)])
+    res = run(p=prop(kind="exit", side="SELL", qty=5), portfolio=book)
+    assert not res.ok and has(res, "exceeds the 4 held")
+    res = run(p=prop(kind="exit", side="SELL", qty=4), portfolio=book)
+    assert res.ok, res.reasons
+
+
+def test_pending_position_still_counts_for_entry_budgets():
+    # 4 real + 1 pending distinct instruments: a 6th is over max_open_positions (5)
+    others = [pos(inst=Instrument(kind="STK", symbol=s), mv=100.0) for s in "ABCD"]
+    book = pf(positions=[*others, pending_pos(1)])
+    res = run(p=prop(inst=Instrument(kind="STK", symbol="MSFT")), portfolio=book)
+    assert not res.ok and has(res, "open positions")

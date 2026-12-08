@@ -83,6 +83,9 @@ class Position(BaseModel):
     avg_cost: float
     market_value_usd: float
     risk_usd: float  # loss to stop, or max loss for defined-risk options
+    # Synthetic: the unfilled remainder of an approved/working agent entry. Counts toward
+    # entry budgets, never as a holding that can be closed.
+    pending: bool = False
 
 
 class Portfolio(BaseModel):
