@@ -186,15 +186,22 @@ class Executor:
                    and float(e.get("cum_qty", -1)) == float(ev.cum_qty)
                    for e in self._store.list_events("fill"))
 
+    def _net_entry(self, proposal_id: str) -> float:
+        """What an entry still holds by its own orders: entry fills minus its stop's
+        fills. Exits are separate proposals (their fills are not attributed to an entry),
+        so they are not subtracted here; the IB-confirmed agent quantity caps the total."""
+        return max(0.0, self._filled(proposal_id, "entry") - self._filled(proposal_id, "stop"))
+
     def _effective_cover(self, stops: list[OpenOrder], live_entries: set[str]) -> float:
         """What ``stops`` protect of the current holding. A bracket stop whose entry is
         still working is sized for that entry's eventual fill (IB will not fill it before
-        its parent), so it counts only up to the entry's filled part."""
+        its parent), so it counts only up to what that entry still holds (net of its own
+        stop's fills)."""
         total = 0.0
         for o in stops:
             rem = o.qty - o.filled
             if o.order_ref in live_entries:
-                rem = min(rem, self._filled(_proposal_id(o.order_ref), "entry"))
+                rem = min(rem, self._net_entry(_proposal_id(o.order_ref)))
             total += rem
         return total
 
@@ -287,14 +294,16 @@ class Executor:
                                   why="stop gone after aborted exit")
 
     async def _rearm(self, entry_ref: str, inst: Instrument, qty_hint: float,
-                     price: float | None, why: str, top_up: bool = False) -> None:
+                     price: float | None, why: str, top_up: bool = False,
+                     max_total: float | None = None) -> None:
         """Re-arm the stop of ``entry_ref``, sized to the agent-held quantity not covered
         by other agent stops (never the owner's manual holdings).
 
         ``top_up``: ``qty_hint`` is the coverage wanted for ``entry_ref`` in total. If
         its stop exists but covers less, it is raised by the gap (still capped by the
         agent-held quantity minus all agent cover); otherwise an existing stop means
-        there is nothing to do."""
+        there is nothing to do. ``max_total``: the stop of ``entry_ref`` never exceeds
+        that entry's size (a bracket child is never raised above its parent)."""
         lock = self._rearm_locks.setdefault(entry_ref, asyncio.Lock())
         async with lock:
             sym = inst.symbol
@@ -315,6 +324,14 @@ class Executor:
                 if own and qty > 0:
                     stop = own[0]
                     new_total = int(stop.qty + qty)
+                    if max_total is not None:
+                        new_total = int(min(new_total, max_total))
+                    if new_total <= stop.qty:
+                        await self._notify(f"UNPROTECTED {sym} ({why}: {qty} uncovered): stop "
+                                           f"{stop.ib_order_id} is already at its entry's "
+                                           "size; check manually")
+                        return
+                    qty = int(new_total - stop.qty)
                     await self._broker.modify_stop_qty(stop.ib_order_id, new_total)
                     self._store.log_event("stop_resized", {
                         "ref": entry_ref, "why": why, "order": stop.ib_order_id,
@@ -324,6 +341,8 @@ class Executor:
                     return
                 if own:
                     return  # covered
+                if max_total is not None:
+                    qty = int(min(qty, max_total))
             except Exception as e:
                 await self._notify(f"UNPROTECTED {sym} ({why}) — re-arm failed: "
                                    f"{type(e).__name__}: {e}")
@@ -403,9 +422,9 @@ class Executor:
         """The entry's stop must cover everything filled on it (capped at what the agent
         holds): re-arm it if gone, raise it if short (e.g. re-armed after a first partial
         fill, then more filled)."""
-        await self._rearm(p.order_ref, p.instrument, self._filled(p.id, "entry"),
+        await self._rearm(p.order_ref, p.instrument, self._net_entry(p.id),
                           p.stop_price, why="entry fill not covered by a live stop",
-                          top_up=True)
+                          top_up=True, max_total=p.qty)
 
     async def verify_stops(self) -> None:
         """Every agent STK/FUT holding has live agent stops covering it; an uncovered one
@@ -437,11 +456,12 @@ class Executor:
                      and o.side == side and is_agent_ref(o.order_ref)]
             covered = self._effective_cover(stops, live_entries)
             if held and covered < held:
-                filled = [p for p in entries if self._filled(p.id, "entry") > 0]
-                # Top up a settled entry's stop first: a working bracket child is tied
-                # to its parent's size.
-                cands = ([p for p in filled if p.order_ref not in live_entries]
-                         or filled)
+                holding = [p for p in entries if self._net_entry(p.id) > 0]
+                refs = {o.order_ref for o in stops}
+                # A settled entry's stop may be topped up; a working entry only gets a
+                # stop if it has none (its bracket child is never raised).
+                cands = ([p for p in holding if p.order_ref not in live_entries]
+                         or [p for p in holding if p.order_ref not in refs])
                 if not cands:
                     await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {held} "
                                        f"but its stops cover {covered:g}; check manually")
@@ -449,51 +469,60 @@ class Executor:
                 p = cands[-1]
                 own = sum(o.qty - o.filled for o in stops if o.order_ref == p.order_ref)
                 await self._rearm(p.order_ref, inst, own + held - covered, p.stop_price,
-                                  why="no live stop at reconcile", top_up=True)
+                                  why="no live stop at reconcile", top_up=True,
+                                  max_total=p.qty)
                 continue
             await self._trim_over_cover(inst, held, stops, live_entries, entries)
 
     async def _trim_over_cover(self, inst: Instrument, held: int, stops: list[OpenOrder],
                                live_entries: set[str], entries: list[Proposal]) -> None:
-        """Agent stops covering more than the agent holds (e.g. a partly filled entry whose
-        DAY order expired while the agent was down, its bracket stop still at the full
-        size) could oversell into manual shares or go short: shrink them to the held
-        quantity, as at end of day. Stops of entries still working are left alone (their
-        bracket covers the rest of the entry as it fills). Never cancels here: with
-        nothing confirmed held, the owner is asked to check."""
+        """Settled agent stops (their entry no longer working) covering more than the
+        settled holding (e.g. a partly filled entry whose DAY order expired while the
+        agent was down, its bracket stop still at the full size) could oversell into
+        manual shares or go short: shrink them, newest first, cancelling one only if
+        nothing is left for it, as at end of day. Working entries' brackets are left
+        alone: they protect what those entries still hold. With no agent holding
+        confirmed by IB at all, nothing is touched (the portfolio may not be synced):
+        the owner is asked to check."""
         settled = [o for o in stops if o.order_ref not in live_entries]
-        # Only what working entries have filled is theirs to protect; the rest of the
-        # holding is the settled stops' job.
-        working_filled = sum(self._filled(p.id, "entry") for p in entries
-                             if p.order_ref in live_entries)
-        target = max(0.0, held - working_filled)
-        excess = sum(o.qty - o.filled for o in settled) - target
+        settled_cover = sum(o.qty - o.filled for o in settled)
+        # What working entries still hold is theirs to protect; the rest is the settled
+        # stops' job.
+        working_net = sum(self._net_entry(p.id) for p in entries
+                          if p.order_ref in live_entries)
+        target = max(0.0, held - working_net)
+        excess = settled_cover - target
         if excess <= 0:
             return
-        if target == 0:
-            await self._notify(f"Agent stops on {inst.symbol} cover "
-                               f"{sum(o.qty - o.filled for o in settled):g} but IB confirms "
-                               "no agent holding; left as is, check manually")
+        if held == 0:
+            await self._notify(f"Agent stops on {inst.symbol} cover {settled_cover:g} but IB "
+                               "confirms no agent holding; left as is, check manually")
             return
         for o in reversed(settled):
             if excess <= 0:
                 break
-            cut = min(excess, o.qty - o.filled - 1)  # keep it positive: never cancel here
-            if cut <= 0:
-                continue
-            new_total = int(o.qty - cut)
+            rem = o.qty - o.filled
             try:
-                await self._broker.modify_stop_qty(o.ib_order_id, new_total)
+                if excess >= rem:
+                    self._own_cancels.add(o.ib_order_id)
+                    await self._broker.cancel(o.ib_order_id)
+                    done = f"cancelled ({rem:g} not needed)"
+                    cut = rem
+                else:
+                    cut = excess
+                    await self._broker.modify_stop_qty(o.ib_order_id, int(o.qty - cut))
+                    done = f"resized {o.qty:g} → {int(o.qty - cut)}"
             except Exception as e:
                 await self._notify(f"OVER-PROTECTED {inst.symbol}: could not shrink stop "
                                    f"{o.ib_order_id} ({type(e).__name__}: {e}); check manually")
                 return
             excess -= cut
             self._store.log_event("stop_resized", {"ref": o.order_ref, "order": o.ib_order_id,
-                                                   "from": o.qty, "to": new_total,
+                                                   "from": o.qty, "to": o.qty - cut,
                                                    "why": "over agent holding at reconcile"})
-            await self._notify(f"OVER-PROTECTED {inst.symbol}: stop {o.ib_order_id} resized "
-                               f"{o.qty:g} → {new_total} to the agent holding of {held}")
+            await self._notify(f"OVER-PROTECTED {inst.symbol}: stop {o.ib_order_id} {done}; "
+                               f"agent holds {held}, of which {working_net:g} under working "
+                               "entries' own stops")
 
     async def on_order_status(self, u: OrderUpdate) -> None:
         if u.kind != "stop" or u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):

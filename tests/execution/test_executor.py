@@ -871,3 +871,77 @@ async def test_verify_stops_tops_up_short_settled_stop_beside_addon(env):
     await env.ex.verify_stops()
     assert env.broker.stop_qty_changes == [(700, 8)]
     assert "UNPROTECTED AAPL" in env.notes.joined()
+
+
+# --- Task 12 fix round 3: net cover of working entries ------------------------------------
+
+async def test_addon_whose_bracket_fired_does_not_shrink_settled_stop(env):
+    """Settled 8 with stop 8; add-on of 10: 6 filled, then its bracket stop sold those 6
+    while the parent still works. The agent holds 8: the settled stop must stay at 8."""
+    _settled = env.add(state="filled", qty=8)
+    _held_stock(env, _settled, filled=8, stop_qty=8)
+    q = env.add(qty=10)
+    await env.ex.execute(q.id)
+    (q_entry,) = await env.orders(q.order_ref, "entry")
+    (q_stop,) = await env.orders(q.order_ref, "stop")
+    await env.broker.emit_fill(q_entry.ib_order_id, qty=6, price=100.0)
+    await env.broker.emit_fill(q_stop.ib_order_id, qty=6, price=95.0)
+    assert env.ex.agent_held(STK) == 8
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.cancelled == []
+    assert env.broker.order(700).qty == 8
+    assert "UNPROTECTED" not in env.notes.joined()
+
+
+async def test_verify_stops_never_raises_a_working_bracket_child(env):
+    q = env.add(qty=10)
+    await env.ex.execute(q.id)
+    (q_entry,) = await env.orders(q.order_ref, "entry")
+    (q_stop,) = await env.orders(q.order_ref, "stop")
+    await env.broker.emit_fill(q_entry.ib_order_id, qty=6, price=100.0)
+    from dataclasses import replace
+    env.broker._orders[q_stop.ib_order_id] = replace(q_stop, qty=2.0)  # shrunk outside
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [] and env.broker.placed_stops == []
+    assert "check manually" in env.notes.joined()
+
+
+async def test_leftover_settled_stop_beside_addon_is_cancelled_not_misreported(env):
+    """The settled position was exited (its stop left over); the agent's 4 are all the
+    working add-on's, under its own bracket."""
+    p = env.add(state="filled", qty=5)
+    _held_stock(env, p, filled=5, stop_qty=5)
+    x = env.add(state="filled", kind="exit", side="SELL", qty=5, stop_price=None)
+    env.store.log_event("fill", {"id": x.id, "kind": "exit", "order": 601, "qty": 5,
+                                 "cum_qty": 5, "price": 101.0, "ts": "x"})
+    env.broker._positions.clear()
+    q = env.add(qty=10)
+    await env.ex.execute(q.id)
+    (q_entry,) = await env.orders(q.order_ref, "entry")
+    await env.broker.emit_fill(q_entry.ib_order_id, qty=4, price=100.0)
+    assert env.ex.agent_held(STK) == 4
+    await env.ex.verify_stops()
+    assert 700 in env.broker.cancelled
+    assert "no agent holding" not in env.notes.joined()
+    assert "OVER-PROTECTED AAPL" in env.notes.joined()
+
+
+async def test_verify_stops_side_follows_sign_for_short_future(env):
+    fut = Instrument(kind="FUT", symbol="MES", multiplier=5.0, expiry=date(2027, 3, 19),
+                     exchange="CME")
+    short = env.add(state="filled", instrument=fut, side="SELL", qty=2, limit_price=5000.0,
+                    stop_price=5050.0)
+    env.store.log_event("fill", {"id": short.id, "kind": "entry", "order": 610, "qty": 2,
+                                 "cum_qty": 2, "price": 5000.0, "ts": "x"})
+    env.add(state="cancelled", instrument=fut, side="BUY", qty=1, limit_price=4990.0,
+            stop_price=4950.0)  # a later long entry that never filled
+    env.broker.add_position(Position(instrument=fut, qty=-2, avg_cost=5000.0,
+                                     market_value_usd=-50_000.0, risk_usd=500.0))
+    # Over-covering buy stop: only a side taken from the (short) sign sees it to trim.
+    env.broker.add_open_order(OpenOrder(order_ref=short.order_ref, ib_order_id=711,
+                                        instrument=fut, side="BUY", qty=3, filled=0,
+                                        kind="stop", price=5050.0))
+    await env.ex.verify_stops()
+    assert env.broker.stop_qty_changes == [(711, 2)]
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED" not in env.notes.joined()
