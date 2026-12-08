@@ -1,5 +1,5 @@
 """Market backdrop for the daily cycle (spec §5.1). Never raises: each optional input is
-None (or NaN for the S&P 500 fields) when its source fails, with a logged warning.
+None (including the S&P 500 and breadth fields) when its source fails, with a logged warning.
 
 Sources (all via the broker's daily bars; last close):
 * VIX: index ``VIX``.
@@ -12,7 +12,6 @@ Sources (all via the broker's daily bars; last close):
 """
 
 import logging
-import math
 from collections.abc import Awaitable, Callable
 from datetime import date
 
@@ -34,10 +33,10 @@ class Backdrop(BaseModel):
     us2y: float | None
     us10y: float | None
     dxy: float | None
-    spx_close: float
-    spx_ma50: float
-    spx_ma200: float
-    breadth_above_ma50_pct: float
+    spx_close: float | None
+    spx_ma50: float | None
+    spx_ma200: float | None
+    breadth_above_ma50_pct: float | None
     econ_events: list[str]
     earnings: dict[str, date]
 
@@ -75,10 +74,10 @@ async def _spx(broker: Broker) -> pd.DataFrame | None:
     return None
 
 
-def _breadth(bars: dict[str, pd.DataFrame]) -> float:
+def _breadth(bars: dict[str, pd.DataFrame]) -> float | None:
     ok = [df["close"] for df in bars.values() if len(df) >= 50]
     if not ok:
-        return 0.0
+        return None
     above = sum(1 for c in ok if c.iloc[-1] > c.tail(50).mean())
     return 100.0 * above / len(ok)
 
@@ -87,7 +86,7 @@ async def build_backdrop(
     broker: Broker, universe: list[str], today: date, *,
     bars: dict[str, pd.DataFrame] | None = None,
     econ_fn: Callable[[date], Awaitable[list[str]]] = econ_events,
-    earnings_fn: Callable[[list[str]], Awaitable[dict[str, date]]] = earnings_dates,
+    earnings_fn: Callable[[list[str], date], Awaitable[dict[str, date]]] = earnings_dates,
 ) -> Backdrop:
     """``bars``: already-fetched universe bars (>= 50 each) to avoid a second fetch."""
     vix = await _index_last(broker, "VIX")
@@ -96,21 +95,20 @@ async def build_backdrop(
     dxy = await _index_last(broker, "DXY")
 
     spx = await _spx(broker)
-    nan = math.nan
     if spx is None:
-        spx_close = spx_ma50 = spx_ma200 = nan
+        spx_close = spx_ma50 = spx_ma200 = None
     else:
         c = spx["close"].astype(float)
         spx_close = float(c.iloc[-1])
-        spx_ma50 = float(c.tail(50).mean()) if len(c) >= 50 else nan
-        spx_ma200 = float(c.tail(200).mean()) if len(c) >= 200 else nan
+        spx_ma50 = float(c.tail(50).mean()) if len(c) >= 50 else None
+        spx_ma200 = float(c.tail(200).mean()) if len(c) >= 200 else None
 
     try:
         ub = bars if bars is not None else await fetch_bars(broker, universe, BREADTH_DAYS)
         breadth = _breadth(ub)
     except Exception as e:  # noqa: BLE001
         log.warning("backdrop: breadth failed: %r", e)
-        breadth = 0.0
+        breadth = None
 
     try:
         events = await econ_fn(today)
@@ -118,7 +116,7 @@ async def build_backdrop(
         log.warning("backdrop: econ events failed: %r", e)
         events = []
     try:
-        earn = await earnings_fn(universe)
+        earn = await earnings_fn(universe, today)
     except Exception as e:  # noqa: BLE001
         log.warning("backdrop: earnings dates failed: %r", e)
         earn = {}

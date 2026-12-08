@@ -287,6 +287,9 @@ def ticker_to_quote(t: Ticker, now: datetime | None = None) -> Quote:
     return Quote(bid=_price(t.bid), ask=_price(t.ask), last=_price(t.last), ts=ts)
 
 
+# Historical-data requests can stall (e.g. no index subscription): bound them.
+HIST_TIMEOUT_S = 30.0
+
 # Exchange of index contracts read via ``bars(kind="IND")``; others default to CBOE.
 INDEX_EXCHANGES = {"DXY": "NYBOT"}
 
@@ -615,10 +618,10 @@ class IBBroker:
             c = await self._qualify(Stock(symbol, "SMART", "USD"))
         cal = math.ceil(days * 365 / 250) + 10
         duration = f"{cal} D" if cal <= 365 else f"{math.ceil(cal / 365)} Y"
-        bars = await self._ib.reqHistoricalDataAsync(
+        bars = await asyncio.wait_for(self._ib.reqHistoricalDataAsync(
             c, endDateTime="", durationStr=duration, barSizeSetting="1 day",
             whatToShow="TRADES", useRTH=True,
-        )
+        ), HIST_TIMEOUT_S)
         return bars_to_frame(bars).tail(days)
 
     async def _open_interest(self, inst: Instrument) -> int | None:

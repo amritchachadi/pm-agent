@@ -1,6 +1,5 @@
 from datetime import date
 
-import pandas as pd
 import pytest
 
 from pm_agent.data.backdrop import build_backdrop
@@ -14,7 +13,7 @@ async def _no_econ(today):
     return ["FOMC decision"]
 
 
-async def _no_earn(symbols):
+async def _no_earn(symbols, today):
     return {"AAA": date(2026, 12, 10)}
 
 
@@ -72,6 +71,18 @@ async def test_spx_falls_back_to_spy_only_when_index_missing():
     assert bd.spx_close == pytest.approx(5000, rel=0.01)
 
 
-async def test_no_spx_data_at_all_gives_nan_not_raise():
+async def test_no_data_at_all_gives_none_not_raise():
     bd = await build_backdrop(FakeBroker(), [], TODAY, econ_fn=_no_econ, earnings_fn=_no_earn)
-    assert pd.isna(bd.spx_close) and bd.breadth_above_ma50_pct == 0.0
+    assert bd.spx_close is None and bd.spx_ma50 is None and bd.spx_ma200 is None
+    assert bd.breadth_above_ma50_pct is None
+
+
+async def test_earnings_fn_receives_today():
+    got = []
+
+    async def earn(symbols, today):
+        got.append(today)
+        return {}
+
+    await build_backdrop(_broker(), ["A"], TODAY, econ_fn=_no_econ, earnings_fn=earn)
+    assert got == [TODAY]

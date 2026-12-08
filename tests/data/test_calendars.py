@@ -1,6 +1,8 @@
 from datetime import date
 from pathlib import Path
 
+import yaml
+
 from pm_agent.data.calendars import earnings_dates, econ_events
 
 CFG = Path(__file__).parents[2] / "config"
@@ -44,4 +46,11 @@ async def test_econ_events_missing_or_bad_file(tmp_path):
 
 
 async def test_shipped_econ_calendar_parses():
-    assert isinstance(await econ_events(date(2026, 12, 15), cfg_dir=CFG), list)
+    raw = yaml.safe_load((CFG / "econ_calendar.yaml").read_text())
+    assert isinstance(raw, list) and len(raw) > 30
+    for item in raw:
+        assert isinstance(item["date"], date) and str(item["event"]).strip()
+    assert {i["date"].year for i in raw} == {2026, 2027}
+    # window starting the day before the 2026-12-09 FOMC decision
+    got = await econ_events(date(2026, 12, 8), cfg_dir=CFG)
+    assert "2026-12-09 FOMC decision" in got
