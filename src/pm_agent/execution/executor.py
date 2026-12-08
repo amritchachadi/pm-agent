@@ -310,9 +310,12 @@ class Executor:
 
     async def _addon(self, p: Proposal, orders: list[OpenOrder]) -> str | None:
         """Why entry ``p`` would be a second agent lot on its instrument, or None."""
+        # Either source holding anything blocks: IB lags a fresh fill, and the agent's
+        # records stay non-zero when the owner sold its shares by hand.
+        records = self.agent_held(p.instrument)
         held = self.agent_qty(p.instrument, await self._broker.positions())
-        if held:
-            return f"agent holds {held}"
+        if records or held:
+            return f"agent holds {held} (records {records})"
         for o in orders:
             if (o.kind == "entry" and o.instrument == p.instrument
                     and is_agent_ref(o.order_ref) and o.order_ref != p.order_ref):

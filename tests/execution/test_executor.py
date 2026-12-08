@@ -1142,3 +1142,29 @@ async def test_verify_stops_side_follows_sign_for_short_future(env):
     assert env.broker.stop_qty_changes == [(711, 2)]
     assert env.broker.placed_stops == []
     assert "UNPROTECTED" not in env.notes.joined()
+
+
+# --- Task 12 fix round 5: the add-on gate reads the agent's own records too ---------------
+
+async def test_addon_refused_when_records_hold_but_ib_shows_none(env):
+    """The owner sold the agent's shares by hand: records 10, IB 0. Still one lot."""
+    p = env.add(state="filled", qty=10)
+    env.store.log_event("fill", {"id": p.id, "kind": "entry", "order": 600, "qty": 10,
+                                 "cum_qty": 10, "price": 100.0, "ts": "x"})
+    q = env.add(qty=5)
+    await env.ex.execute(q.id)
+    assert env.state(q) == "failed" and env.last_note(q) == "add-on not supported in v1"
+    assert env.broker.placed_entries == []
+
+
+async def test_addon_refused_while_portfolio_lags_a_full_fill(env):
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    await env.broker.emit_fill(entry.ib_order_id, qty=10, price=100.0,
+                               update_positions=False)  # IB portfolio not updated yet
+    assert env.ex.agent_qty(STK, await env.broker.positions()) == 0
+    q = env.add(qty=5)
+    await env.ex.execute(q.id)
+    assert env.state(q) == "failed" and env.last_note(q) == "add-on not supported in v1"
+    assert [x.id for x in env.broker.placed_entries] == [p.id]
