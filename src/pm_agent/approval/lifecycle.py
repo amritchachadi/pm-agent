@@ -46,6 +46,7 @@ class Approvals:
         on_approved: Callable[[str], Awaitable[None]] | None = None,
         *,
         owner_chat_id: int,
+        is_halted: Callable[[], bool] = lambda: False,
     ) -> None:
         self._store = store
         self._broker = broker
@@ -56,6 +57,8 @@ class Approvals:
         self._us_etfs = us_etfs
         self._on_approved = on_approved
         self._owner = owner_chat_id
+        self._is_halted = is_halted
+        self._tasks: set[asyncio.Task[None]] = set()
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -108,42 +111,64 @@ class Approvals:
             outcome, detail = await self._decide(proposal_id, approve)
         self._record(proposal_id, approve, chat_id, outcome, detail)
         if outcome == "approved" and self._on_approved is not None:
-            try:
-                await self._on_approved(proposal_id)
-            except Exception as e:
-                log.exception("on_approved failed for %s", proposal_id)
-                await self._notify(
-                    f"Proposal {proposal_id[:8]} approved but execution failed: "
-                    f"{type(e).__name__}: {e}"
-                )
+            # Background task: the Telegram handler returns at once, so /halt and other
+            # updates are processed while the order executes.
+            task = asyncio.create_task(self._run_on_approved(proposal_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         return outcome
+
+    async def _run_on_approved(self, proposal_id: str) -> None:
+        assert self._on_approved is not None
+        try:
+            await self._on_approved(proposal_id)
+        except Exception as e:
+            log.exception("on_approved failed for %s", proposal_id)
+            await self._notify(
+                f"Proposal {proposal_id[:8]} approved but execution failed: "
+                f"{type(e).__name__}: {e}"
+            )
+
+    async def drain(self) -> None:
+        """Wait for running on_approved tasks (tests, graceful shutdown)."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     async def _decide(self, proposal_id: str, approve: bool) -> tuple[Outcome, str]:
         p = self._store.get_proposal(proposal_id)
         if p is None or p.state != "pending":
             return "ignored", "missing or not pending"
-        now = self._clock()
-        if self._expired(p, now):
-            if self._store.transition(p.id, {"pending"}, "expired", note="approval too late"):
-                await self._notify(f"Proposal {p.id[:8]} ({p.instrument.symbol}) expired "
-                                   "before your decision; nothing was done.")
-                return "expired", ""
-            return "ignored", "lost race"
+        if self._expired(p, self._clock()):
+            return await self._expire_late(p)
         if not approve:
             if self._store.transition(p.id, {"pending"}, "rejected", note="owner rejected"):
                 return "rejected", ""
             return "ignored", "lost race"
-        return await self._approve(p, now)
+        if p.kind == "entry" and self._is_halted():
+            return await self._block(p, ["trading halted by owner"])
+        return await self._approve(p)
 
-    async def _approve(self, p: Proposal, now: datetime) -> tuple[Outcome, str]:
+    async def _expire_late(self, p: Proposal) -> tuple[Outcome, str]:
+        if self._store.transition(p.id, {"pending"}, "expired", note="approval too late"):
+            await self._notify(f"Proposal {p.id[:8]} ({p.instrument.symbol}) expired "
+                               "before your decision; nothing was done.")
+            return "expired", ""
+        return "ignored", "lost race"
+
+    async def _approve(self, p: Proposal) -> tuple[Outcome, str]:
         limits, mandate = self._settings.limits, self._settings.mandate
         try:
-            quote = await self._broker.quote(p.instrument)
+            # Quote last, so slow liquidity/portfolio reads cannot age it.
             liquidity = await self._broker.liquidity(p.instrument)
             pf = await self._portfolio_fn()
+            quote = await self._broker.quote(p.instrument)
         except Exception as e:
             log.exception("approval data fetch failed for %s", p.id)
             return await self._block(p, [f"could not fetch fresh data: {type(e).__name__}"])
+        # Fresh time after the awaits: expiry and quote age are judged as of now.
+        now = self._clock()
+        if self._expired(p, now):
+            return await self._expire_late(p)
 
         if p.kind != "adjust_stop":  # adjust_stop sends no limit price
             mid = quote.mid

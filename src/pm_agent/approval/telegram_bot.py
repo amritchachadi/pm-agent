@@ -8,7 +8,6 @@ the URL) is raised to WARNING on start.
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from pydantic import SecretStr
@@ -84,7 +83,6 @@ class TelegramNotifier:
         chat_id: int,
         commands: dict[str, Callable[[], Awaitable[str]]],
         portfolio_fn: Callable[[], Awaitable[Portfolio]],
-        expiry_min: int,
     ) -> None:
         unknown = set(commands) - set(COMMANDS)
         if unknown:
@@ -92,14 +90,13 @@ class TelegramNotifier:
         self._chat_id = chat_id
         self._commands = commands
         self._portfolio_fn = portfolio_fn
-        self._expiry_min = expiry_min
         self._approvals: Approvals | None = None
         self._app: Application = ApplicationBuilder().token(token.get_secret_value()).build()
         owner = filters.Chat(chat_id=chat_id)
         for name in COMMANDS:
             if name in commands:
                 self._app.add_handler(CommandHandler(name, self._command, filters=owner))
-        self._app.add_handler(CallbackQueryHandler(self._on_callback, pattern=_CALLBACK_RE))
+        self._app.add_handler(CallbackQueryHandler(self._on_callback, pattern=_CALLBACK_RE, block=False))
         self._app.add_error_handler(self._on_error)
 
     def attach(self, approvals: "Approvals") -> None:
@@ -136,7 +133,8 @@ class TelegramNotifier:
         except Exception:
             log.exception("portfolio unavailable while formatting proposal %s", p.id)
             pf = None
-        text = format_proposal(p, pf, expires_at=p.created_at + timedelta(minutes=self._expiry_min))
+        expires = self._approvals.expires_at(p) if self._approvals is not None else None
+        text = format_proposal(p, pf, expires_at=expires)
         await self._app.bot.send_message(chat_id=self._chat_id, text=text,
                                          reply_markup=keyboard(p.id))
 
@@ -164,7 +162,9 @@ class TelegramNotifier:
             return
         message = query.message
         chat_id = message.chat.id if message is not None else None
-        if not is_owner_chat(chat_id, self._chat_id):
+        user_id = query.from_user.id if query.from_user is not None else None
+        # Private owner chat: the tapping user's id equals the chat id. Require both.
+        if not (is_owner_chat(chat_id, self._chat_id) and is_owner_chat(user_id, self._chat_id)):
             log.warning("callback from foreign chat ignored")
             return  # don't even answer: no information to strangers
         parsed = parse_callback(query.data)
@@ -174,7 +174,7 @@ class TelegramNotifier:
         proposal_id, approve = parsed
         await query.answer("Approving…" if approve else "Rejecting…")
         try:
-            outcome: str = await self._approvals.on_decision(proposal_id, approve, chat_id)
+            outcome: str = await self._approvals.on_decision(proposal_id, approve, chat_id)  # type: ignore[arg-type]
         except Exception:
             log.exception("decision on %s failed", proposal_id)
             outcome = "error"

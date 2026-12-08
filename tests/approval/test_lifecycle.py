@@ -55,7 +55,8 @@ def stock_prop(**kw) -> Proposal:
 
 
 class Env:
-    def __init__(self, slow_quote: float = 0.0) -> None:
+    def __init__(self, slow_quote: float = 0.0, halted: bool = False) -> None:
+        self.halted = halted
         self.store = Store(":memory:")
         self.broker = FakeBroker()
         self.notes = Notes()
@@ -80,7 +81,8 @@ class Env:
             self.approved.append(pid)
 
         self.ap = Approvals(self.store, self.broker, self.settings, self.notes, self.clock,
-                            pf_fn, frozenset({"SPY"}), on_approved, owner_chat_id=OWNER)
+                            pf_fn, frozenset({"SPY"}), on_approved, owner_chat_id=OWNER,
+                            is_halted=lambda: self.halted)
 
     def quote(self, inst, bid, ask):
         self.broker.set_quote(inst, bid=bid, ask=ask, last=(bid + ask) / 2, ts=self.clock())
@@ -107,6 +109,7 @@ async def test_double_approve_places_once(env):
     await env.ap.submit(p)
     assert await env.ap.on_decision(p.id, True, OWNER) == "approved"
     assert await env.ap.on_decision(p.id, True, OWNER) == "ignored"
+    await env.ap.drain()
     assert env.store.get_proposal(p.id).state == "approved"
     assert env.approved == [p.id]
 
@@ -120,6 +123,7 @@ async def test_concurrent_double_tap_approves_once():
     results = await asyncio.gather(e.ap.on_decision(p.id, True, OWNER),
                                    e.ap.on_decision(p.id, True, OWNER))
     assert sorted(results) == ["approved", "ignored"]
+    await e.ap.drain()
     assert e.approved == [p.id]
 
 
@@ -242,6 +246,7 @@ async def test_on_approved_error_is_contained(env):
     p = stock_prop()
     await env.ap.submit(p)
     assert await env.ap.on_decision(p.id, True, OWNER) == "approved"
+    await env.ap.drain()
     assert any("executor exploded" in t for t in env.notes.texts)
 
 
@@ -256,3 +261,82 @@ async def test_expire_due(env):
     assert len(env.notes.texts) == 1
     await env.ap.expire_due()
     assert len(env.notes.texts) == 1
+
+
+async def test_expiry_rechecked_after_slow_quote(env):
+    """C1: the quote fetch takes us past expiry -> expired, never approved."""
+    p = stock_prop()
+    await env.ap.submit(p)
+    orig = env.broker.quote
+
+    async def slow_quote(inst):
+        env.clock.t = NOW + timedelta(minutes=30, seconds=5)
+        return await orig(inst)
+
+    env.broker.quote = slow_quote  # type: ignore[method-assign]
+    assert await env.ap.on_decision(p.id, True, OWNER) == "expired"
+    await env.ap.drain()
+    assert env.store.get_proposal(p.id).state == "expired"
+    assert env.approved == []
+    assert env.notes.texts
+
+
+async def test_slow_liquidity_does_not_age_quote(env):
+    """C1: liquidity/portfolio are read before the quote, and now is taken after."""
+    p = stock_prop()
+    await env.ap.submit(p)
+    orig_liq = env.broker.liquidity
+
+    async def slow_liq(inst):
+        env.clock.t += timedelta(seconds=90)  # > max_quote_age_s
+        return await orig_liq(inst)
+
+    async def live_quote(inst):  # a real quote is stamped when fetched
+        from pm_agent.models import Quote
+        return Quote(bid=99.95, ask=100.05, last=100.0, ts=env.clock())
+
+    env.broker.liquidity = slow_liq  # type: ignore[method-assign]
+    env.broker.quote = live_quote  # type: ignore[method-assign]
+    assert await env.ap.on_decision(p.id, True, OWNER) == "approved"
+    await env.ap.drain()
+    assert env.approved == [p.id]
+
+
+async def test_halt_blocks_entry_approval(env):
+    env.halted = True
+    p = stock_prop()
+    await env.ap.submit(p)
+    assert await env.ap.on_decision(p.id, True, OWNER) == "blocked"
+    stored = env.store.get_proposal(p.id)
+    assert stored.state == "blocked" and stored.block_reason == "trading halted by owner"
+    assert any("trading halted by owner" in t for t in env.notes.texts)
+    assert env.approved == []
+
+
+async def test_halt_does_not_block_exit(env):
+    env.halted = True
+    env.pf = portfolio([Position(instrument=STK, qty=5, avg_cost=90, market_value_usd=500,
+                                 risk_usd=25)])
+    p = stock_prop(kind="exit", side="SELL", stop_price=None)
+    await env.ap.submit(p)
+    assert await env.ap.on_decision(p.id, True, OWNER) == "approved"
+    await env.ap.drain()
+    assert env.approved == [p.id]
+
+
+async def test_on_approved_runs_in_background(env):
+    """The decision returns before execution finishes (bot stays responsive)."""
+    gate = asyncio.Event()
+
+    async def slow_exec(pid: str) -> None:
+        await gate.wait()
+        env.approved.append(pid)
+
+    env.ap._on_approved = slow_exec
+    p = stock_prop()
+    await env.ap.submit(p)
+    assert await asyncio.wait_for(env.ap.on_decision(p.id, True, OWNER), 1) == "approved"
+    assert env.approved == []
+    gate.set()
+    await env.ap.drain()
+    assert env.approved == [p.id]
