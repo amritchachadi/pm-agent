@@ -1,0 +1,5 @@
+morning: "08:30"
+proposals: "09:45"
+reviews: ["12:30", "15:00"]
+eod_cancel: "15:55"
+journal: "16:30"

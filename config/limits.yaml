@@ -1,0 +1,20 @@
+risk_per_trade_pct: 1.0
+max_position_pct: 20.0
+max_open_positions: 5
+max_futures_contracts: 1
+futures_enabled: false
+futures_min_nav_usd: 15000
+allow_credit_spreads: false
+daily_loss_halt_pct: 3.0
+drawdown_halt_pct: 10.0
+min_stock_adv: 1000000
+max_option_spread_pct: 10.0
+min_open_interest: 500
+max_quote_age_s: 60
+regime_budget_pct:
+  risk_on: 100
+  neutral: 60
+  risk_off: 30
+max_proposals_per_cycle: 3
+price_tolerance_stock_pct: 0.5
+price_tolerance_option_pct: 5.0
