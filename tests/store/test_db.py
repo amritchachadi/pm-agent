@@ -228,3 +228,38 @@ def test_transition_event_and_row_share_timestamp(s):
     ts = s._conn.execute("SELECT ts FROM events").fetchone()["ts"]
     ua = s._conn.execute("SELECT updated_at FROM proposals").fetchone()["updated_at"]
     assert ts == ua
+
+
+# --- flags (Task 12) ---------------------------------------------------------------------
+
+def test_flags_set_get_clear(s):
+    assert s.get_flag("halt") is None
+    s.set_flag("halt", "owner")
+    assert s.get_flag("halt") == "owner"
+    s.set_flag("halt", "drawdown")
+    assert s.get_flag("halt") == "drawdown"
+    s.set_flag("halt", None)
+    assert s.get_flag("halt") is None
+    s.set_flag("halt", None)  # clearing an unset flag is fine
+    assert [e["name"] for e in s.list_events("flag")] == ["halt", "halt", "halt"]
+
+
+def test_flags_persist_and_schema_is_compatible(tmp_path):
+    path = tmp_path / "x.sqlite"
+    a = Store(path)
+    a.set_flag("halt", "drawdown")
+    a.close()
+    b = Store(path)  # re-running the schema on an existing DB keeps data
+    assert b.get_flag("halt") == "drawdown"
+    b.close()
+
+
+def test_high_water_rebased_after_reset(s):
+    s.record_nav(date(2026, 12, 1), 12_000.0)
+    s.record_nav(date(2026, 12, 2), 10_000.0)
+    s.rebase_high_water(date(2026, 12, 2), 10_500.0)
+    assert s.high_water() == 10_500.0
+    s.record_nav(date(2026, 12, 3), 10_200.0)
+    assert s.high_water() == 10_500.0
+    s.record_nav(date(2026, 12, 4), 11_000.0)
+    assert s.high_water() == 11_000.0

@@ -36,6 +36,7 @@ from ib_async import (
     Bag,
     ComboLeg,
     Contract,
+    ExecutionFilter,
     Fill,
     Forex,
     Future,
@@ -404,6 +405,18 @@ def fill_to_event(fill: Fill) -> FillEvent:
                      cum_qty=float(ex.cumQty), price=float(ex.price), ts=ts, kind=kind)
 
 
+def executions_to_events(fills: Iterable[Fill]) -> list[FillEvent]:
+    """FillEvents for a reqExecutions answer, oldest first. Like the live handler, a
+    combo order counts once, by its BAG execution (its per-leg executions are dropped)."""
+    fills = list(fills)
+    bag_orders = {(f.execution.orderId, f.execution.permId) for f in fills
+                  if f.contract.secType == "BAG"}
+    events = [fill_to_event(f) for f in fills
+              if f.contract.secType == "BAG"
+              or (f.execution.orderId, f.execution.permId) not in bag_orders]
+    return sorted(events, key=lambda e: e.ts)
+
+
 def trade_to_update(trade: Trade) -> OrderUpdate:
     ref, kind = _kind_and_ref(trade.order.orderRef)
     s = trade.orderStatus
@@ -567,6 +580,14 @@ class IBBroker:
                 kind=kind, price=_order_price(t.order),
             ))
         return out
+
+    async def executions(self, since: datetime | None) -> list[FillEvent]:
+        """Executions IB still reports (the current day) at or after ``since``."""
+        flt = ExecutionFilter()
+        if since is not None:
+            flt.time = since.astimezone(UTC).strftime("%Y%m%d-%H:%M:%S")  # UTC form
+        fills = await asyncio.wait_for(self._ib.reqExecutionsAsync(flt), _REQ_TIMEOUT_S)
+        return executions_to_events(fills)
 
     async def positions(self) -> list[Position]:
         items = [i for i in self._ib.portfolio(self._account) if _num(i.position)]

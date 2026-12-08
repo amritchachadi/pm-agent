@@ -750,3 +750,42 @@ async def test_multiple_stops_share_one_cancel_deadline():
     with pytest.raises(ExitAborted, match=r"\[7, 8\]"):
         await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.3).place_exit(prop(**EXIT))
     assert time.monotonic() - t0 < 0.55 and ib.cancelled == [7, 8] and ib.placed == []
+
+
+# --- Task 12: executions backfill ------------------------------------------------------
+
+async def test_executions_maps_like_live_fills_and_drops_combo_legs():
+    from datetime import timedelta
+
+    ib = StubIB()
+    broker = IBBroker(Mandate(), ib=ib)
+    bag = to_contract(SPREAD, leg_con_ids=[11, 22])
+
+    def fill(contract, price, eid, order_id, ref, t, perm):
+        ex = Execution(execId=eid, time=t, shares=Decimal(1), price=Decimal(price),
+                       orderId=order_id, permId=perm, cumQty=Decimal(1), orderRef=ref)
+        return Fill(contract=contract, execution=ex, commissionReport=CommissionReport(),
+                    time=t)
+
+    t0, t1 = NOW, NOW + timedelta(minutes=5)
+    leg1 = Option("AAPL", "20270115", 100, "C", "SMART", multiplier="100", currency="USD")
+    leg2 = Option("AAPL", "20270115", 110, "C", "SMART", multiplier="100", currency="USD")
+    stock = Stock("AAPL", "SMART", "USD")
+    fills = [fill(stock, "100", "s", 5, "pm-abc", t1, 70),
+             fill(leg1, "5.0", "a", 9, "pm-s", t0, 80),
+             fill(leg2, "1.8", "b", 9, "pm-s", t0, 80),
+             fill(bag, "3.2", "c", 9, "pm-s", t0, 80),
+             fill(leg1, "4.0", "m", 0, "", t0, 90)]  # the owner's own option trade
+    seen = {}
+
+    async def req(execFilter=None):
+        seen["filter"] = execFilter
+        return fills
+
+    ib.reqExecutionsAsync = req
+    evs = await broker.executions(datetime(2026, 12, 8, 14, 0, tzinfo=UTC))
+    assert [(e.order_ref, e.kind, e.price, e.ib_order_id) for e in evs] == [
+        ("pm-s", "entry", 3.2, 9), ("", "entry", 4.0, 0), ("pm-abc", "entry", 100.0, 5)]
+    assert seen["filter"].time == "20261208-14:00:00"
+    await broker.executions(None)
+    assert seen["filter"].time == ""

@@ -16,7 +16,11 @@ position UNPROTECTED. The executor alerts and re-arms it with ``place_stop``, at
 ``REARM_MAX`` times per entry within ``REARM_WINDOW`` (a rejected replacement must not
 loop); past that it asks for manual action. Stops the agent cancels itself (eod at zero
 fill, the broker's exit flow, the OCA stop of a fully filled exit) are remembered by
-order ID so their cancel reports raise no alarm. That memory is in-process only.
+order ID so their cancel reports raise no alarm. That memory is in-process only, so after
+a restart ``verify_stops`` checks every agent holding before stop-status handling resumes.
+An agent entry fill (STK/FUT) also checks for a live stop and re-arms one if it is gone
+(owner-cancelled bracket stop, a fill landing after a cancel). ``on_fill`` records each
+execution once (same order and cumulative quantity), so a backfill can replay them.
 
 Option expiry: agent option holdings (OPT, FOP, SPREAD) within ``expiry_propose_days``
 NYSE sessions of expiry get one ``expiry_close`` proposal (deterministic id per
@@ -165,6 +169,22 @@ class Executor:
                 best[ev["order"]] = max(best.get(ev["order"], 0.0), float(ev["cum_qty"]))
         return sum(best.values())
 
+    def filled_qty(self, proposal_id: str, kind: str) -> float:
+        """Units filled on ``proposal_id``'s orders of role ``kind`` (store fill events)."""
+        return self._filled(proposal_id, kind)
+
+    def agent_qty(self, inst: Instrument, positions: list[Position]) -> int:
+        """Agent-held units of ``inst`` that the broker's ``positions`` confirm."""
+        return _cap(self.agent_held(inst), _broker_held(inst, positions))
+
+    def _recorded(self, pid: str, ev: FillEvent) -> bool:
+        """This execution is already a fill event (same order and cumulative quantity):
+        a re-delivery or a backfill of a fill the live callback already recorded."""
+        return any(e.get("id") == pid and e.get("kind") == ev.kind
+                   and e.get("order") == ev.ib_order_id
+                   and float(e.get("cum_qty", -1)) == float(ev.cum_qty)
+                   for e in self._store.list_events("fill"))
+
     def agent_held(self, inst: Instrument) -> int:
         """Signed units the agent holds in ``inst``, from the store's fill events."""
         props = {p.id: p for p in self._store.list_proposals() if p.instrument == inst}
@@ -310,10 +330,16 @@ class Executor:
 
     # -- broker callbacks --------------------------------------------------------------
 
-    async def on_fill(self, ev: FillEvent) -> None:
+    async def on_fill(self, ev: FillEvent, *, check_stop: bool = True) -> None:
+        """Record an agent fill (once per execution) and update its proposal. An entry
+        fill of a STK/FUT entry also checks that a live agent stop protects it and
+        re-arms it if not (owner-cancelled bracket stop, fill landing after a cancel).
+        Backfill passes ``check_stop=False`` and runs ``verify_stops`` once afterwards."""
         if not is_agent_ref(ev.order_ref):
             return  # the owner's manual order
         pid = _proposal_id(ev.order_ref)
+        if self._recorded(pid, ev):
+            return
         self._store.log_event("fill", {"id": pid, "kind": ev.kind, "order": ev.ib_order_id,
                                        "qty": ev.qty, "cum_qty": ev.cum_qty,
                                        "price": ev.price, "ts": ev.ts})
@@ -336,6 +362,61 @@ class Executor:
                     self._own_cancels.add(stop_id)
         await self._notify(f"FILL {p.kind} {p.side} {ev.qty:g} {sym} @ {ev.price:g} "
                            f"({ev.cum_qty:g}/{p.qty})")
+        if (check_stop and ev.kind == "entry" and p.kind == "entry"
+                and p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None):
+            await self._check_entry_stop(p)
+
+    async def _check_entry_stop(self, p: Proposal) -> None:
+        try:
+            orders = await self._broker.open_orders()
+        except Exception as e:
+            await self._notify(f"UNPROTECTED? could not verify the stop of {p.instrument.symbol} "
+                               f"after an entry fill ({type(e).__name__}: {e})")
+            return
+        self._remember(orders)
+        if any(o.kind == "stop" and o.order_ref == p.order_ref for o in orders):
+            return
+        await self._rearm(p.order_ref, p.instrument, self._filled(p.id, "entry"),
+                          p.stop_price, why="entry filled without a live stop")
+
+    async def verify_stops(self) -> None:
+        """Every agent STK/FUT holding has live agent stops covering it; an uncovered one
+        is re-armed on its latest filled entry without a stop (startup/reconnect check:
+        the in-memory record of our own cancels is lost on restart, so this runs before
+        stop-status handling is enabled)."""
+        try:
+            orders = await self._broker.open_orders()
+            positions = await self._broker.positions()
+        except Exception as e:
+            await self._notify(f"UNPROTECTED? stop check failed: could not read the account "
+                               f"({type(e).__name__}: {e})")
+            return
+        self._remember(orders)
+        by_inst: dict[Instrument, list[Proposal]] = {}
+        for p in self._store.list_proposals():
+            if (p.kind == "entry" and p.instrument.kind in _BRACKET_KINDS
+                    and p.stop_price is not None):
+                by_inst.setdefault(p.instrument, []).append(p)
+        for inst, entries in by_inst.items():
+            held = self.agent_qty(inst, positions)
+            if held == 0:
+                continue
+            side = "SELL" if held > 0 else "BUY"
+            stops = [o for o in orders if o.kind == "stop" and o.instrument == inst
+                     and o.side == side and is_agent_ref(o.order_ref)]
+            covered = sum(o.qty - o.filled for o in stops)
+            if covered >= abs(held):
+                continue
+            refs = {o.order_ref for o in stops}
+            cands = [p for p in entries
+                     if self._filled(p.id, "entry") > 0 and p.order_ref not in refs]
+            if not cands:
+                await self._notify(f"UNPROTECTED {inst.symbol}: the agent holds {abs(held)} "
+                                   f"but its stops cover {covered:g}; check manually")
+                continue
+            p = cands[-1]
+            await self._rearm(p.order_ref, inst, abs(held) - covered, p.stop_price,
+                              why="no live stop at reconcile")
 
     async def on_order_status(self, u: OrderUpdate) -> None:
         if u.kind != "stop" or u.status not in _STOP_GONE or not is_agent_ref(u.order_ref):
@@ -366,20 +447,7 @@ class Executor:
             await self._notify(f"EOD cancel failed: could not read open orders "
                                f"({type(e).__name__}: {e})")
             return
-        self._remember(orders)
-        for p in self._store.list_proposals({"working"}):
-            if p.kind != "entry":
-                continue
-            mine = [o for o in orders if o.order_ref == p.order_ref]
-            entry = next((o for o in mine if o.kind == "entry"), None)
-            if entry is None:
-                continue  # fully filled, or gone already
-            try:
-                await self._eod_one(p, entry, [o for o in mine if o.kind == "stop"])
-            except Exception as e:
-                log.exception("eod cancel of %s failed", p.id)
-                await self._notify(f"EOD cancel FAILED for {p.instrument.symbol} "
-                                   f"({p.id[:8]}): {type(e).__name__}: {e}")
+        await self._cancel_entries(orders, "EOD")
         # Fresh read: the entry cancels above can take seconds, and an exit placed
         # meanwhile must not be mistaken for an expired one.
         try:
@@ -389,6 +457,32 @@ class Executor:
                                f"({type(e).__name__}: {e})")
             return
         await self._reconcile_exits(orders)
+
+    async def cancel_working_entries(self, label: str = "HALT") -> int:
+        """Cancel every working entry order now (owner ``/halt``) with the end-of-day
+        logic: a partly filled entry keeps its stop, resized to the filled quantity.
+        Stops of held positions and exits are untouched. Returns the entries handled."""
+        orders = await self._broker.open_orders()
+        return await self._cancel_entries(orders, label)
+
+    async def _cancel_entries(self, orders: list[OpenOrder], label: str) -> int:
+        self._remember(orders)
+        n = 0
+        for p in self._store.list_proposals({"working"}):
+            if p.kind != "entry":
+                continue
+            mine = [o for o in orders if o.order_ref == p.order_ref]
+            entry = next((o for o in mine if o.kind == "entry"), None)
+            if entry is None:
+                continue  # fully filled, or gone already
+            n += 1
+            try:
+                await self._eod_one(p, entry, [o for o in mine if o.kind == "stop"], label)
+            except Exception as e:
+                log.exception("%s cancel of %s failed", label, p.id)
+                await self._notify(f"{label} cancel FAILED for {p.instrument.symbol} "
+                                   f"({p.id[:8]}): {type(e).__name__}: {e}")
+        return n
 
     async def _await_gone(self, ib_order_id: int) -> bool:
         loop = asyncio.get_running_loop()
@@ -400,14 +494,17 @@ class Executor:
                 return False
             await asyncio.sleep(0.1)
 
-    async def _eod_one(self, p: Proposal, entry: OpenOrder, stops: list[OpenOrder]) -> None:
+    async def _eod_one(self, p: Proposal, entry: OpenOrder, stops: list[OpenOrder],
+                       label: str = "EOD") -> None:
         sym = p.instrument.symbol
+        tag = label.lower()
         self._store.log_event("eod_cancel", {"id": p.id, "order": entry.ib_order_id,
-                                             "filled_before": entry.filled, "qty": p.qty})
+                                             "filled_before": entry.filled, "qty": p.qty,
+                                             "label": label})
         await self._broker.cancel(entry.ib_order_id)
         # A fill can land while the cancel is in flight: decide on the final quantity only.
         if not await self._await_gone(entry.ib_order_id):
-            await self._notify(f"EOD cancel of {sym} entry {entry.ib_order_id} not confirmed "
+            await self._notify(f"{label} cancel of {sym} entry {entry.ib_order_id} not confirmed "
                                f"within {self.cancel_timeout_s:g}s; its stop was left as is "
                                f"({p.id[:8]})")
             return
@@ -415,15 +512,15 @@ class Executor:
         self._store.log_event("eod_cancel_done", {"id": p.id, "filled": final})
         if final >= p.qty:
             self._store.transition(p.id, {"working"}, "filled",
-                                   note="filled while eod cancel was in flight")
+                                   note=f"filled while {tag} cancel was in flight")
             return
         if final == 0:
             self._own_cancels.update(s.ib_order_id for s in stops)
             for s in stops:  # IB cancels the bracket child with its parent
                 with contextlib.suppress(LookupError):
                     await self._broker.cancel(s.ib_order_id)
-            if self._store.transition(p.id, {"working"}, "cancelled", note="eod unfilled"):
-                await self._notify(f"EOD: cancelled unfilled {p.side} {p.qty} {sym} "
+            if self._store.transition(p.id, {"working"}, "cancelled", note=f"{tag} unfilled"):
+                await self._notify(f"{label}: cancelled unfilled {p.side} {p.qty} {sym} "
                                    f"({p.id[:8]})")
             return
         protected = p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None
@@ -437,13 +534,13 @@ class Executor:
                 await self._broker.modify_stop_qty(stop.ib_order_id, final)
             except LookupError:
                 await self._rearm(p.order_ref, p.instrument, final, price,
-                                  why="eod: stop gone after partial fill")
+                                  why=f"{tag}: stop gone after partial fill")
         elif protected:
             await self._rearm(p.order_ref, p.instrument, final, p.stop_price,
-                              why="eod: no stop after partial fill")
+                              why=f"{tag}: no stop after partial fill")
         if self._store.transition(p.id, {"working"}, "cancelled",
                                   note=f"partial {final}/{p.qty}"):
-            text = (f"EOD: cancelled the rest of {p.side} {p.qty} {sym} ({p.id[:8]}); "
+            text = (f"{label}: cancelled the rest of {p.side} {p.qty} {sym} ({p.id[:8]}); "
                     f"{final} filled")
             if stops or protected:
                 text += f", stop sized to {final}"

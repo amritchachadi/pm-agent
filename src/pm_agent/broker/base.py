@@ -177,6 +177,12 @@ class Broker(Protocol):
 
     async def open_orders(self) -> list[OpenOrder]: ...
 
+    async def executions(self, since: datetime | None) -> list[FillEvent]:
+        """Executions at or after ``since`` (None: all IB still reports, i.e. the current
+        day), mapped exactly like live fills: agent and manual, oldest first. Used to
+        backfill fills missed while disconnected or down."""
+        ...
+
     async def quote(self, inst: Instrument) -> Quote: ...
 
     async def bars(self, symbol: str, days: int,

@@ -15,6 +15,9 @@ from pathlib import Path
 from pm_agent.models import Proposal, ProposalState
 
 
+HWM_RESET_FLAG = "hwm_reset"
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -159,9 +162,47 @@ class Store:
             )
 
     def high_water(self) -> float | None:
+        """Highest recorded NAV; after ``rebase_high_water`` the rebased NAV or any
+        higher NAV recorded on a later day."""
         with self._lock:
-            row = self._conn.execute("SELECT MAX(nav_usd) AS m FROM nav").fetchone()
-            return row["m"]
+            reset = self.get_flag(HWM_RESET_FLAG)
+            if reset is None:
+                row = self._conn.execute("SELECT MAX(nav_usd) AS m FROM nav").fetchone()
+                return row["m"]
+            r = json.loads(reset)
+            row = self._conn.execute(
+                "SELECT MAX(nav_usd) AS m FROM nav WHERE date > ?", (r["date"],)
+            ).fetchone()
+            return max(float(r["nav_usd"]), row["m"] or float("-inf"))
+
+    def rebase_high_water(self, d: date, nav_usd: float) -> None:
+        """Owner ``/resume`` after a drawdown halt: the drawdown is measured from here."""
+        self.set_flag(HWM_RESET_FLAG, json.dumps({"date": d.isoformat(), "nav_usd": nav_usd}))
+
+    # -- flags -------------------------------------------------------------
+
+    def get_flag(self, name: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM flags WHERE name=?", (name,)
+            ).fetchone()
+            return row["value"] if row else None
+
+    def set_flag(self, name: str, value: str | None) -> None:
+        """Set (or, with None, clear) a persistent flag such as ``halt``. Audited."""
+        with self._lock:
+            if value is None:
+                cur = self._conn.execute("DELETE FROM flags WHERE name=?", (name,))
+                if cur.rowcount == 0:
+                    return  # was not set: nothing to audit
+            else:
+                self._conn.execute(
+                    "INSERT INTO flags(name, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(name) DO UPDATE SET value=excluded.value,"
+                    " updated_at=excluded.updated_at",
+                    (name, value, _now()),
+                )
+            self.log_event("flag", {"name": name, "value": value})
 
     def start_of_day_nav(self, d: date) -> float | None:
         with self._lock:

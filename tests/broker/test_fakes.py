@@ -215,3 +215,22 @@ async def test_exit_with_manual_shares_protects_agent_qty_only():
     with pytest.raises(ValueError):
         await fb.place_stop("pm-other", STK, 6, 95.0)
     assert await fb.place_stop("pm-other", STK, 5, 95.0)
+
+
+async def test_executions_replay_fills_including_undelivered():
+    fb = FakeBroker()
+    seen = []
+
+    async def cb(ev):
+        seen.append(ev)
+
+    fb.on_fill(cb)
+    entry_id, _ = await fb.place_entry(prop())
+    t0 = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 8, 16, 0, tzinfo=UTC)
+    a = await fb.emit_fill(entry_id, qty=4, price=100.0, ts=t0)
+    b = await fb.emit_fill(entry_id, qty=6, price=100.5, ts=t1, deliver=False)  # while down
+    assert seen == [a]
+    assert await fb.executions(None) == [a, b]
+    assert await fb.executions(t1) == [b]
+    assert (b.cum_qty, b.kind, b.order_ref) == (10.0, "entry", "pm-abc")

@@ -27,3 +27,9 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     date TEXT PRIMARY KEY,
     tokens INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS flags (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);

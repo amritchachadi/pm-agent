@@ -15,6 +15,8 @@ Quick reference (used by Tasks 9–12)::
     stop_id = await fb.place_stop("pm-abc", inst, 6, 95.0)  # re-arm a stop
     await fb.emit_order_status(entry_id, "Cancelled")  # calls on_order_status callbacks
     await fb.emit_disconnect()              # calls on_disconnect callbacks
+    await fb.emit_fill(entry_id, 4, 100.0, deliver=False)  # filled while we were down
+    await fb.executions(since)              # every fill so far (IB reqExecutions)
 
 Recorded calls: ``placed_entries`` / ``placed_exits`` (Proposals, successful calls
 only), ``placed_stops`` ((entry order_ref, stop id)), ``cancelled`` (order IDs),
@@ -93,6 +95,7 @@ class FakeBroker:
         self._fill_cbs: list[Callable[[FillEvent], Awaitable[None]]] = []
         self._status_cbs: list[Callable[[OrderUpdate], Awaitable[None]]] = []
         self._disc_cbs: list[Callable[[], Awaitable[None]]] = []
+        self.fill_log: list[FillEvent] = []  # every execution, delivered or not
 
     # --- scripting ---------------------------------------------------------------------
 
@@ -175,6 +178,11 @@ class FakeBroker:
 
     async def liquidity(self, inst: Instrument) -> Liquidity:
         return self.liquidities.get(inst, Liquidity(adv=None, spread_pct=None, open_interest=None))
+
+    async def executions(self, since: datetime | None) -> list[FillEvent]:
+        """Every execution (agent and manual) at or after ``since``, oldest first,
+        whether or not it was delivered to on_fill (like IB's reqExecutions)."""
+        return [ev for ev in self.fill_log if since is None or ev.ts >= since]
 
     # --- Broker: orders ----------------------------------------------------------------
 
@@ -295,11 +303,14 @@ class FakeBroker:
     # --- event emitters ----------------------------------------------------------------
 
     async def emit_fill(self, ib_order_id: int, qty: float, price: float,
-                        ts: datetime | None = None, update_positions: bool = True) -> FillEvent:
+                        ts: datetime | None = None, update_positions: bool = True,
+                        deliver: bool = True) -> FillEvent:
         """Fill ``qty`` of an open order at ``price``: updates the order (removed when
         complete), its OCA sibling (reduced by ``qty``), the position (unless
-        ``update_positions=False``) and calls on_fill. A bracket stop cannot fill while
-        its parent entry is open and unfilled (RuntimeError)."""
+        ``update_positions=False``), records it for ``executions`` and calls on_fill
+        (unless ``deliver=False``: the fill happened while the agent was disconnected).
+        A bracket stop cannot fill while its parent entry is open and unfilled
+        (RuntimeError)."""
         o = self._orders[ib_order_id]
         parent = self._orders.get(self._parent_of.get(ib_order_id, -1))
         if parent is not None and parent.filled == 0:
@@ -322,8 +333,10 @@ class FakeBroker:
             self._apply_fill(o.instrument, qty if o.side == "BUY" else -qty, price)
         ev = FillEvent(order_ref=o.order_ref, ib_order_id=ib_order_id, qty=float(qty),
                        cum_qty=float(cum), price=price, ts=ts or datetime.now(UTC), kind=o.kind)
-        for cb in self._fill_cbs:
-            await cb(ev)
+        self.fill_log.append(ev)
+        if deliver:
+            for cb in self._fill_cbs:
+                await cb(ev)
         return ev
 
     async def emit_order_status(self, ib_order_id: int, status: str) -> OrderUpdate:

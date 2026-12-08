@@ -693,3 +693,62 @@ async def test_eod_reconcile_sees_exit_placed_during_entry_cancel(env):
     assert env.state(x) == "working"
     assert "did not fill" not in env.notes.joined()
     assert env.state(p) == "cancelled"
+
+
+# --- Task 12: stop check on entry fills, backfill dedupe, halt cancel ----------------------
+
+async def test_on_fill_rearms_missing_stop_of_entry(env):
+    """Owner cancelled the bracket stop of an unfilled entry; then the entry fills."""
+    env.broker.on_order_status(env.ex.on_order_status)
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    (stop,) = await env.orders(p.order_ref, "stop")
+    await env.broker.emit_order_status(stop.ib_order_id, "Cancelled")  # nothing held yet
+    assert env.broker.placed_stops == []
+    await env.broker.emit_fill(entry.ib_order_id, qty=10, price=100.0)
+    ((ref, new_id),) = env.broker.placed_stops
+    assert ref == p.order_ref
+    assert (env.broker.order(new_id).qty, env.broker.order(new_id).price) == (10, 95.0)
+    assert "UNPROTECTED AAPL" in env.notes.joined() and "re-armed" in env.notes.joined()
+
+
+async def test_on_fill_with_live_stop_does_not_rearm(env):
+    p, _ = await env.filled_stock_entry()
+    assert env.broker.placed_stops == []
+    assert "UNPROTECTED" not in env.notes.joined()
+
+
+async def test_on_fill_option_entry_needs_no_stop(env):
+    p = env.add(instrument=OPT, qty=1, limit_price=2.0, stop_price=None)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    await env.broker.emit_fill(entry.ib_order_id, qty=1, price=2.0)
+    assert env.broker.placed_stops == [] and "UNPROTECTED" not in env.notes.joined()
+
+
+async def test_on_fill_skips_already_recorded_execution(env):
+    p = env.add(qty=10)
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    ev = await env.broker.emit_fill(entry.ib_order_id, qty=4, price=100.0)
+    n = len(env.notes.texts)
+    await env.ex.on_fill(ev)  # the same execution again (backfill after a restart)
+    assert len(env.events("fill")) == 1
+    assert len(env.notes.texts) == n
+
+
+async def test_cancel_working_entries_keeps_stops_of_partial_fills(env):
+    a = env.add(qty=10)
+    await env.ex.execute(a.id)
+    (a_entry,) = await env.orders(a.order_ref, "entry")
+    (a_stop,) = await env.orders(a.order_ref, "stop")
+    await env.broker.emit_fill(a_entry.ib_order_id, qty=4, price=100.0)
+    b = env.add(qty=5)
+    await env.ex.execute(b.id)
+    n = await env.ex.cancel_working_entries(label="HALT")
+    assert n == 2
+    assert env.state(a) == "cancelled" and env.state(b) == "cancelled"
+    assert env.broker.order(a_stop.ib_order_id).qty == 4  # stop resized, kept
+    assert await env.orders(b.order_ref) == []
+    assert "HALT" in env.notes.joined()
