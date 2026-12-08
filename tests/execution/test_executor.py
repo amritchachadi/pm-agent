@@ -619,9 +619,9 @@ async def test_no_rearm_over_manual_shares_after_unfilled_bracket_cancel(env):
 async def test_rejected_replacement_stop_does_not_loop(env):
     entry, stop_id = await env.filled_stock_entry()
     env.broker.on_order_status(env.ex.on_order_status)
-    await env.broker.emit_order_status(stop_id, "Rejected")
+    await env.broker.emit_order_status(stop_id, "Inactive")
     ((_, new_id),) = env.broker.placed_stops
-    await env.broker.emit_order_status(new_id, "Rejected")
+    await env.broker.emit_order_status(new_id, "Inactive")
     assert len(env.broker.placed_stops) == 1
     assert "re-arm rejected, manual action required" in env.notes.joined()
 
@@ -672,3 +672,24 @@ async def test_eod_reconciles_expired_exit(env):
     await env.ex.eod_cancel()
     assert env.state(x) == "cancelled"
     assert env.last_note(x).startswith("day expired")
+
+
+async def test_eod_reconcile_sees_exit_placed_during_entry_cancel(env):
+    held, _ = await env.filled_stock_entry()
+    p = env.add(qty=10, instrument=Instrument(kind="STK", symbol="MSFT", multiplier=1.0))
+    await env.ex.execute(p.id)
+    (entry,) = await env.orders(p.order_ref, "entry")
+    x = env.add(kind="exit", side="SELL", qty=10, stop_price=None)
+    real_cancel = env.broker.cancel
+
+    async def cancel_while_exit_goes_live(oid: int) -> None:
+        if oid == entry.ib_order_id:  # the owner's approved exit executes meanwhile
+            await env.ex.execute(x.id)
+        await real_cancel(oid)
+
+    env.broker.cancel = cancel_while_exit_goes_live  # type: ignore[method-assign]
+    env.notes.texts.clear()
+    await env.ex.eod_cancel()
+    assert env.state(x) == "working"
+    assert "did not fill" not in env.notes.joined()
+    assert env.state(p) == "cancelled"

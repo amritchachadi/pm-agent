@@ -380,6 +380,14 @@ class Executor:
                 log.exception("eod cancel of %s failed", p.id)
                 await self._notify(f"EOD cancel FAILED for {p.instrument.symbol} "
                                    f"({p.id[:8]}): {type(e).__name__}: {e}")
+        # Fresh read: the entry cancels above can take seconds, and an exit placed
+        # meanwhile must not be mistaken for an expired one.
+        try:
+            orders = await self._broker.open_orders()
+        except Exception as e:
+            await self._notify(f"EOD exit reconcile skipped: could not read open orders "
+                               f"({type(e).__name__}: {e})")
+            return
         await self._reconcile_exits(orders)
 
     async def _await_gone(self, ib_order_id: int) -> bool:
