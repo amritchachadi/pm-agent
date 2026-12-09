@@ -2,6 +2,7 @@
 
 Skipped unless PM_PAPER=1. Read-only: nothing here places orders.
 Run: PM_PAPER=1 uv run pytest -m paper -v
+Without market-data subscriptions: PM_PAPER=1 PM_MARKET_DATA=delayed uv run pytest -m paper -v
 """
 
 import os
@@ -20,7 +21,8 @@ pytestmark = [
 
 @pytest.fixture
 async def broker():
-    b = IBBroker(Mandate(mode="paper", live_trading=False, ib_client_id=91))
+    data = os.environ.get("PM_MARKET_DATA", "live")
+    b = IBBroker(Mandate(mode="paper", live_trading=False, ib_client_id=91, market_data=data))
     yield b
     await b.disconnect()
 

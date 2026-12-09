@@ -479,9 +479,11 @@ class IBBroker:
             self._ib.disconnect()
             raise
         self._account = accounts[0]
-        # 1 = live data (paper/live), 3 = delayed (dry_run: delayed data is fine there).
-        self._ib.reqMarketDataType(3 if m.mode == "dry_run" else 1)
-        log.info("connected to IB account %s (mode %s)", self._account, m.mode)
+        # 1 = live data, 3 = delayed (dry_run, or paper on free delayed quotes).
+        delayed = m.mode == "dry_run" or m.market_data == "delayed"
+        self._ib.reqMarketDataType(3 if delayed else 1)
+        log.info("connected to IB account %s (mode %s, %s data)", self._account, m.mode,
+                 "delayed" if delayed else "live")
         return self._account
 
     async def disconnect(self) -> None:

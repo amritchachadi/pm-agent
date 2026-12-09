@@ -373,6 +373,12 @@ async def test_connect_dry_run_uses_delayed_data():
     assert ib.data_type == 3
 
 
+async def test_connect_paper_with_delayed_market_data_uses_delayed_data():
+    ib = StubIB()
+    await IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib).connect()
+    assert ib.data_type == 3
+
+
 def test_live_mode_requires_live_trading():
     with pytest.raises(AccountSafetyError):
         check_account("U123", Mandate(mode="live", live_trading=False))

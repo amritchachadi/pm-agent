@@ -48,6 +48,10 @@ Do these once, in order. Tick each box.
   - [ ] US Securities Snapshot & Futures Value Bundle
   - [ ] US Equity and Options Add-On
   - [ ] OPRA (US options)
+  - No subscriptions yet? Set `market_data: delayed` in `config/mandate.yaml` (paper or
+    dry_run only; live refuses it). The agent then uses IBKR's free 15-minute delayed
+    quotes and the paper account still simulates orders and fills, against those delayed
+    prices: the whole workflow runs, but fill prices and slippage are not realistic.
 
 ### Telegram
 
@@ -374,7 +378,8 @@ project folder. Ctrl-C stops it.
       cent, and Claude picks the contract itself (only the expiry floor is checked). Decide
       whether that is acceptable, or ask for tick rounding from IBKR's contract details
       and code-side contract selection first.
-- [ ] Then, and only then: `mode: live`, `live_trading: true`, `ib_port: 4001`, IB
+- [ ] Then, and only then: `mode: live`, `live_trading: true`, `market_data: live`
+      (with the subscriptions above), `ib_port: 4001`, IB
       Gateway on the live account, and restart.
 
 Claude is not a licensed advisor. These are your calls.

@@ -5,7 +5,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from pm_agent.config import Secrets, load_settings
+from pm_agent.config import Mandate, Secrets, load_settings
 
 CONFIG = Path(__file__).resolve().parent.parent / "config"
 
@@ -48,3 +48,17 @@ def test_secrets_read_env_and_hide_token(monkeypatch):
     assert s.telegram_chat_id == 42
     assert s.telegram_bot_token.get_secret_value() == "abc123"
     assert "abc123" not in repr(s)
+
+
+def test_market_data_defaults_to_live():
+    assert Mandate().market_data == "live"
+
+
+def test_delayed_market_data_allowed_in_paper_and_dry_run():
+    assert Mandate(mode="paper", market_data="delayed").market_data == "delayed"
+    assert Mandate(mode="dry_run", market_data="delayed").market_data == "delayed"
+
+
+def test_live_mode_refuses_delayed_market_data():
+    with pytest.raises(ValidationError, match="delayed"):
+        Mandate(mode="live", live_trading=True, market_data="delayed")

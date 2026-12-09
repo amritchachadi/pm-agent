@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
@@ -39,6 +39,9 @@ class Mandate(BaseModel):
     model_config = _STRICT
 
     mode: Literal["dry_run", "paper", "live"] = "paper"
+    # "delayed": free 15-min delayed quotes (no market-data subscription). IB's paper
+    # account still simulates fills, against delayed prices. dry_run is always delayed.
+    market_data: Literal["live", "delayed"] = "live"
     live_trading: bool = False
     allow_us_etfs: bool = False
     long_only_stocks: bool = True
@@ -49,6 +52,13 @@ class Mandate(BaseModel):
     expiry_propose_days: int = 5
     expiry_force_days: int = 1
     llm_daily_token_budget: int = 2_000_000
+
+    @model_validator(mode="after")
+    def _live_needs_live_data(self) -> "Mandate":
+        if self.mode == "live" and self.market_data == "delayed":
+            raise ValueError("mode live requires market_data: live (delayed quotes are "
+                             "for dry_run and paper only)")
+        return self
 
 
 class Schedule(BaseModel):
