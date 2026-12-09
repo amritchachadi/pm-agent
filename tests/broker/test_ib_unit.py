@@ -42,12 +42,13 @@ from pm_agent.broker.ib import (
     nav_from_account_values,
     position_risk_usd,
     spread_leg_contracts,
+    spread_quote_from_legs,
     ticker_to_quote,
     to_contract,
     usd_per_unit,
 )
 from pm_agent.config import Mandate
-from pm_agent.models import Instrument, OptionLeg, Proposal
+from pm_agent.models import Instrument, OptionLeg, Proposal, Quote
 
 NOW = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
 EXP = date(2027, 1, 15)
@@ -960,3 +961,69 @@ async def test_implied_vol_none_when_ib_sends_nothing(monkeypatch):
     broker = IBBroker(Mandate(mode="paper"), ib=ib)
     assert await broker.implied_vol("AAPL") is None
     assert len(ib.mkt_cancelled) == 1
+
+
+
+# ---------- spread quotes built from leg quotes (delayed data has no combo quotes) ----------
+
+def _q(bid, ask, ts=NOW):
+    return Quote(bid=bid, ask=ask, last=None, ts=ts)
+
+
+def test_spread_quote_from_legs_is_natural_debit_market():
+    long_, short = _q(8.0, 8.4), _q(2.9, 3.1)
+    q = spread_quote_from_legs([(1, long_), (-1, short)])
+    assert q.bid == pytest.approx(8.0 - 3.1) and q.ask == pytest.approx(8.4 - 2.9)
+    assert q.mid == pytest.approx((4.9 + 5.5) / 2)
+
+
+def test_spread_quote_from_legs_uses_oldest_leg_time():
+    early = datetime(2026, 12, 8, 14, 0, tzinfo=UTC)
+    q = spread_quote_from_legs([(1, _q(8.0, 8.4, NOW)), (-1, _q(2.9, 3.1, early))])
+    assert q.ts == early
+
+
+def test_spread_quote_from_legs_missing_leg_side_has_no_mid():
+    q = spread_quote_from_legs([(1, _q(8.0, 8.4)), (-1, _q(None, 3.1))])
+    assert q.mid is None
+
+
+class SpreadQuoteStub(OrderStub):
+    """Combo tickers come back empty (as on delayed data); legs have quotes."""
+
+    def __init__(self, leg_quotes):
+        super().__init__()
+        self.leg_quotes = leg_quotes  # strike -> (bid, ask)
+        self.ticker_reqs = []
+
+    async def qualifyContractsAsync(self, c):
+        c.conId = c.conId or int(getattr(c, "strike", 0) or 0) or 1
+        return [c]
+
+    async def reqTickersAsync(self, c):
+        self.ticker_reqs.append(c.secType)
+        if c.secType == "BAG":
+            return [Ticker(contract=c)]
+        bid, ask = self.leg_quotes[c.strike]
+        return [Ticker(contract=c, bid=bid, ask=ask, time=NOW)]
+
+
+ACN_SPREAD = Instrument(kind="SPREAD", symbol="ACN", multiplier=100, legs=(
+    OptionLeg(right="C", strike=255.0, expiry=date(2027, 1, 15), ratio=1),
+    OptionLeg(right="C", strike=275.0, expiry=date(2027, 1, 15), ratio=-1)))
+
+
+async def test_delayed_spread_quote_is_built_from_legs():
+    ib = SpreadQuoteStub({255.0: (8.0, 8.4), 275.0: (2.9, 3.1)})
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(ACN_SPREAD)
+    assert q.bid == pytest.approx(4.9) and q.ask == pytest.approx(5.5)
+    assert "BAG" not in ib.ticker_reqs  # no point asking: delayed data has no combo quote
+
+
+async def test_live_spread_quote_falls_back_to_legs_when_combo_is_empty():
+    ib = SpreadQuoteStub({255.0: (8.0, 8.4), 275.0: (2.9, 3.1)})
+    broker = IBBroker(Mandate(mode="paper"), ib=ib)
+    q = await broker.quote(ACN_SPREAD)
+    assert q.mid == pytest.approx(5.2)
+    assert ib.ticker_reqs[0] == "BAG"

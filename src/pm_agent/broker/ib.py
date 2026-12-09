@@ -295,6 +295,22 @@ def ticker_to_quote(t: Ticker, now: datetime | None = None) -> Quote:
     return Quote(bid=_price(t.bid), ask=_price(t.ask), last=_price(t.last), ts=ts)
 
 
+def spread_quote_from_legs(legs: Sequence[tuple[float, Quote]]) -> Quote:
+    """The natural market of a spread from its legs' quotes, ``(signed ratio, quote)``:
+    bid = what selling the spread fetches (long legs at their bid, short legs bought
+    back at their ask), ask = what buying it costs. A missing leg side leaves that side
+    None. Time is the oldest leg's."""
+    bid: float | None = 0.0
+    ask: float | None = 0.0
+    for ratio, q in legs:
+        n = abs(ratio)
+        lb, la = (q.bid, q.ask) if ratio > 0 else (q.ask, q.bid)
+        sign = 1 if ratio > 0 else -1
+        bid = None if bid is None or lb is None else bid + sign * n * lb
+        ask = None if ask is None or la is None else ask + sign * n * la
+    return Quote(bid=bid, ask=ask, last=None, ts=min(q.ts for _, q in legs))
+
+
 # Historical-data requests can stall (e.g. no index subscription): bound them.
 HIST_TIMEOUT_S = 30.0
 
@@ -482,7 +498,7 @@ class IBBroker:
             raise
         self._account = accounts[0]
         # 1 = live data, 3 = delayed (dry_run, or paper on free delayed quotes).
-        delayed = m.mode == "dry_run" or m.market_data == "delayed"
+        delayed = self._delayed()
         self._ib.reqMarketDataType(3 if delayed else 1)
         log.info("connected to IB account %s (mode %s, %s data)", self._account, m.mode,
                  "delayed" if delayed else "live")
@@ -645,9 +661,27 @@ class IBBroker:
     # market data ---------------------------------------------------------------------
 
     async def quote(self, inst: Instrument) -> Quote:
+        """Spreads: IB's combo quote on live data, else (delayed data has no combo
+        quotes) the natural market built from the legs' quotes."""
+        if inst.kind == "SPREAD" and self._delayed():
+            return await self._spread_from_legs(inst)
         c = await self._contract(inst)
         (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(c), _REQ_TIMEOUT_S)
-        return ticker_to_quote(t)
+        q = ticker_to_quote(t)
+        if inst.kind == "SPREAD" and q.mid is None:
+            return await self._spread_from_legs(inst)
+        return q
+
+    def _delayed(self) -> bool:
+        return self._m.mode == "dry_run" or self._m.market_data == "delayed"
+
+    async def _spread_from_legs(self, inst: Instrument) -> Quote:
+        legs = []
+        for leg, c in zip(inst.legs, spread_leg_contracts(inst), strict=True):
+            q = await self._qualify(c)
+            (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(q), _REQ_TIMEOUT_S)
+            legs.append((leg.ratio, ticker_to_quote(t)))
+        return spread_quote_from_legs(legs)
 
     async def bars(self, symbol: str, days: int,
                    kind: Literal["STK", "IND"] = "STK") -> pd.DataFrame:

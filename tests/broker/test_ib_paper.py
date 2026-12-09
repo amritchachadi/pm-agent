@@ -66,3 +66,24 @@ async def test_implied_vol_AAPL_is_plausible_or_unknown(broker):
     iv = await broker.implied_vol("AAPL")
     print(f"AAPL implied vol: {iv}")
     assert iv is None or 5 < iv < 200
+
+
+async def test_spread_quote_AAPL_call_spread_has_mid(broker):
+    # On delayed data the quote is built from the legs; on live data from the combo.
+    from datetime import date as _d
+
+    from pm_agent.models import OptionLeg
+    await broker.connect()
+    exps, strikes = await broker.option_chain("AAPL")
+    last = (await broker.bars("AAPL", 1))["close"].iloc[-1]
+    # A monthly expiry (third Friday) with round strikes: listed on every chain.
+    exp = next(e for e in exps if (e - _d.today()).days > 30 and e.weekday() == 4
+               and 15 <= e.day <= 21)
+    k1 = round(last / 10) * 10.0
+    k2 = k1 + 10.0
+    spread = Instrument(kind="SPREAD", symbol="AAPL", multiplier=100, legs=(
+        OptionLeg(right="C", strike=k1, expiry=exp, ratio=1),
+        OptionLeg(right="C", strike=k2, expiry=exp, ratio=-1)))
+    q = await broker.quote(spread)
+    print(f"AAPL {exp} {k1}/{k2} call spread: bid {q.bid} ask {q.ask}")
+    assert q.mid is not None and 0 < q.mid < k2 - k1

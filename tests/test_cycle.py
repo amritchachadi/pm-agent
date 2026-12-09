@@ -732,3 +732,44 @@ async def test_option_chain_failure_does_not_stop_the_memo(tmp_path):
     (u,) = e.llm.of(ThesisMemo)
     assert u["context"]["options"] is None
     assert len(e.cycle.candidates) == 1
+
+
+# ---------- telling the owner when nothing is proposed ----------
+
+async def test_all_dropped_sends_one_summary(tmp_path):
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=REJECT)
+    e = Env(tmp=tmp_path, watchlist=("AAA", "BBB"), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (text,) = [t for t in e.notes.texts if "No entry proposals" in t]
+    assert "2 candidates" in text
+    assert "AAA" in text and "BBB" in text and "risk_officer" in text
+    assert "crowded trade" in text
+
+
+async def test_summary_reasons_are_shortened(tmp_path):
+    long_reason = RiskVerdict(decision="reject", reasons=["x" * 500])
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=long_reason)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (text,) = [t for t in e.notes.texts if "No entry proposals" in t]
+    assert len(text) < 400
+
+
+async def test_no_candidates_says_so(tmp_path):
+    llm = FakeLLM(regime=RISK_ON, thesis=None)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert any("No entry proposals today: the morning meeting found no candidates" in t
+               for t in e.notes.texts)
+
+
+async def test_no_summary_when_something_is_proposed(env):
+    await env.cycle.morning()
+    await env.cycle.proposals()
+    assert env.submitted()
+    assert not any("No entry proposals" in t for t in env.notes.texts)

@@ -113,6 +113,20 @@ def _rank_pct(r: float | None, universe: list[float]) -> float | None:
     return 100.0 * sum(1 for u in universe if u <= r) / len(universe)
 
 
+_DROP_REASON_CHARS = 60
+
+
+def _no_proposals_text(n: int, drops: list[tuple[str, str, str]]) -> str:
+    """One Telegram line per dropped candidate: symbol, stage, shortened reason."""
+    lines = [f"No entry proposals today: {n} candidates, all dropped."]
+    for sym, stage, reason in drops:
+        r = " ".join(reason.split())
+        if len(r) > _DROP_REASON_CHARS:
+            r = r[:_DROP_REASON_CHARS - 1] + "…"
+        lines.append(f"- {sym} ({stage}): {r}")
+    return truncate("\n".join(lines))
+
+
 def _leg_instrument(spread: Instrument, leg: OptionLeg) -> Instrument:
     """How the broker reports one leg of ``spread`` (same rule as the executor)."""
     kind = "OPT" if spread.exchange == "SMART" else "FOP"
@@ -443,6 +457,8 @@ class PMCycle:
             return
         if not cands:
             log.info("proposals: no candidates")
+            await self._notify("No entry proposals today: the morning meeting found no "
+                               "candidates.")
             return
         limits = self._settings.limits
         pf = await self.portfolio()
@@ -453,6 +469,7 @@ class PMCycle:
             await self._notify(f"No entry proposals today: {halt}")
             return
         submitted = 0
+        drops: list[tuple[str, str, str]] = []
         for c in cands:
             sym = c.instrument.symbol
             if submitted >= limits.max_proposals_per_cycle:
@@ -461,6 +478,7 @@ class PMCycle:
             dup = self._duplicate(c.instrument)
             if dup:
                 self._drop(sym, c.source, "duplicate", dup)
+                drops.append((sym, "duplicate", dup))
                 continue
             try:
                 out = await self._prepare(c, pf)
@@ -469,6 +487,7 @@ class PMCycle:
                 out = ("error", f"{type(e).__name__}: {e}")
             if isinstance(out, tuple):
                 self._drop(sym, c.source, *out)
+                drops.append((sym, *out))
                 continue
             self._store.log_event("proposal_source", {"id": out.id, "symbol": sym,
                                                       "source": c.source})
@@ -477,6 +496,8 @@ class PMCycle:
             # Later candidates in this cycle are checked against this one too.
             pf = pf.model_copy(update={"positions": [*pf.positions,
                                                      _synthetic(out, out.qty)]})
+        if submitted == 0:
+            await self._notify(_no_proposals_text(len(cands), drops))
 
     async def _prepare(self, c: Candidate, pf: Portfolio) -> Proposal | tuple[str, str]:
         """A proposal ready to submit, or ``(stage, reason)`` for a drop."""
