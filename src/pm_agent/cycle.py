@@ -38,8 +38,9 @@ from pm_agent.brain.client import LLM
 from pm_agent.broker import ib
 from pm_agent.broker.base import Broker
 from pm_agent.config import Settings
-from pm_agent.data.backdrop import Backdrop, build_backdrop
+from pm_agent.data.backdrop import Backdrop, build_backdrop, spx_bars
 from pm_agent.data.calendars import DEFAULT_CFG, earnings_dates, econ_events
+from pm_agent.data.technicals import option_context, snapshot
 from pm_agent.data.universe import fetch_bars, load_universe
 from pm_agent.execution.executor import Executor
 from pm_agent.models import (
@@ -94,6 +95,22 @@ def _dedupe[T](xs: Iterable[T]) -> list[T]:
 
 def _finite(x: float | None) -> float | None:
     return x if x is not None and math.isfinite(x) else None
+
+
+def _ret_6m(df: pd.DataFrame | None) -> float | None:
+    """126-session return (the momentum screen's window), or None."""
+    if df is None or len(df) <= 126:
+        return None
+    c = df["close"].astype(float)
+    r = float(c.iloc[-1] / c.iloc[-127] - 1)
+    return r if math.isfinite(r) else None
+
+
+def _rank_pct(r: float | None, universe: list[float]) -> float | None:
+    """Percent of the universe's returns at or below ``r`` (100 = the strongest)."""
+    if r is None or not universe:
+        return None
+    return 100.0 * sum(1 for u in universe if u <= r) / len(universe)
 
 
 def _leg_instrument(spread: Instrument, leg: OptionLeg) -> Instrument:
@@ -240,9 +257,29 @@ class PMCycle:
                    for p in self._store.list_proposals(_OPEN_STATES))
 
     async def _build_backdrop(self, symbols: list[str], today: date,
-                              bars: dict[str, pd.DataFrame]) -> Backdrop:
+                              bars: dict[str, pd.DataFrame],
+                              spx: pd.DataFrame | None = None) -> Backdrop:
         return await build_backdrop(self._broker, symbols, today, bars=bars,
-                                    econ_fn=self._econ_fn, earnings_fn=self._earnings_fn)
+                                    econ_fn=self._econ_fn, earnings_fn=self._earnings_fn,
+                                    spx=spx)
+
+    async def _options(self, sym: str, close: float | None, today: date) -> dict | None:
+        """Option chain context for a thesis memo, or None (no chain, or IB failed)."""
+        if close is None:
+            return None
+        try:
+            exps, strikes = await self._broker.option_chain(sym)
+        except Exception as e:  # noqa: BLE001 - the memo goes ahead without it
+            log.warning("option chain for %s failed: %r", sym, e)
+            return None
+        if not exps or not strikes:
+            return None
+        try:
+            iv = await self._broker.implied_vol(sym)
+        except Exception as e:  # noqa: BLE001
+            log.warning("implied vol for %s failed: %r", sym, e)
+            iv = None
+        return option_context(exps, strikes, close=close, today=today, implied_vol_pct=iv)
 
     # -- portfolio ---------------------------------------------------------------------
 
@@ -340,8 +377,9 @@ class PMCycle:
         symbols = _dedupe(watch + universe)
         bars = await fetch_bars(self._broker, symbols, BARS_DAYS)  # once, for all uses
         held = sorted({p.instrument.symbol for p in pf.positions})
+        spx = await spx_bars(self._broker)
         backdrop = await self._build_backdrop(_dedupe(symbols + held + unfilled), today,
-                                              bars)
+                                              bars, spx)
         self.backdrop = backdrop
 
         view = await pm.regime(self._llm, backdrop, self._store.latest_journal())
@@ -357,6 +395,7 @@ class PMCycle:
         ideas: list[tuple[str | ScreenHit, str, str]] = [(w, w, "watchlist") for w in watch]
         ideas += [(h, h.symbol, h.signal) for h in hits if h.symbol not in watch]
 
+        rets_6m = [r for r in (_ret_6m(bars.get(u)) for u in universe) if r is not None]
         cap = 2 * s.limits.max_proposals_per_cycle
         fe = s.limits.futures_enabled and nav >= s.limits.futures_min_nav_usd
         self.candidates = []
@@ -369,7 +408,11 @@ class PMCycle:
             ctx = {"today": today.isoformat(), "regime": view, "source": source,
                    "last_close": last, "atr20": atr,
                    "earnings_date": backdrop.earnings.get(sym), "held_symbols": held,
-                   "unfilled_entries": unfilled}
+                   "unfilled_entries": unfilled,
+                   "technicals": snapshot(df, spx=spx,
+                                          ret_6m_rank_pct=_rank_pct(_ret_6m(df), rets_6m))
+                   if df is not None else {},
+                   "options": await self._options(sym, last, today)}
             memo = await pm.thesis(self._llm, idea, ctx, futures_enabled=fe)
             if memo is None:
                 self._drop(sym, source, "thesis",

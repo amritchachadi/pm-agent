@@ -671,3 +671,64 @@ async def test_thesis_prompt_gets_todays_date(env):
     await env.cycle.morning()
     ctxs = [u["context"] for u in env.llm.of(ThesisMemo)]
     assert ctxs and all(c["today"] == TODAY.isoformat() for c in ctxs)
+
+
+# ---------- richer thesis context ----------
+
+async def test_thesis_context_has_technical_snapshot(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    await e.cycle.morning()
+    t = e.llm.of(ThesisMemo)[0]["context"]["technicals"]
+    for k in ("ma50", "ma200", "ret_6m_pct", "rsi14", "low_20d", "high_52w",
+              "realized_vol_20d_pct"):
+        assert t[k] is not None, k
+    assert len(t["closes_60d"]) == 60
+
+
+async def test_thesis_context_has_relative_strength_vs_spx(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.broker.set_index_bars("SPX", make_bars(trend(260, 0.0001)))
+    await e.cycle.morning()
+    t = e.llm.of(ThesisMemo)[0]["context"]["technicals"]
+    assert t["spx_ret_6m_pct"] is not None and t["rel_strength_6m_pct"] > 0
+
+
+async def test_thesis_context_ranks_6m_return_in_universe(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=(), universe=("AAA", "BBB", "CCC", "DDD", "EEE"))
+    for i, s in enumerate(("AAA", "BBB", "CCC", "DDD", "EEE")):
+        e.broker.set_bars(s, make_bars(trend(260, 0.0005 + i * 0.0005)))
+    await e.cycle.morning()
+    ranks = {u["idea"]["symbol"]: u["context"]["technicals"]["ret_6m_universe_rank_pct"]
+             for u in e.llm.of(ThesisMemo)}
+    assert ranks["EEE"] == 100.0  # the strongest; screen hits are the top 20%
+
+
+async def test_thesis_context_has_option_chain(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.broker.chains["AAA"] = ([date(2026, 12, 18), date(2027, 1, 15), date(2028, 1, 21)],
+                              [50.0, 95.0, 100.0, 105.0, 200.0])
+    e.broker.ivs["AAA"] = 28.0
+    await e.cycle.morning()
+    o = e.llm.of(ThesisMemo)[0]["context"]["options"]
+    assert o["expiries"] == ["2026-12-18", "2027-01-15"]
+    assert 100.0 in o["strikes_near_price"] and 200.0 not in o["strikes_near_price"]
+    assert o["implied_vol_pct"] == 28.0
+
+
+async def test_thesis_context_options_none_without_chain(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    await e.cycle.morning()
+    assert e.llm.of(ThesisMemo)[0]["context"]["options"] is None
+
+
+async def test_option_chain_failure_does_not_stop_the_memo(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+
+    async def boom(symbol):
+        raise TimeoutError("ib slow")
+
+    e.broker.option_chain = boom
+    await e.cycle.morning()
+    (u,) = e.llm.of(ThesisMemo)
+    assert u["context"]["options"] is None
+    assert len(e.cycle.candidates) == 1

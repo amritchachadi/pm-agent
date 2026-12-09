@@ -904,3 +904,59 @@ def test_trade_to_update_carries_ib_rejection_reason():
     assert is_rejection(trade_to_update(Trade(
         contract=t.contract, order=order, orderStatus=OrderStatus(orderId=5,
                                                                   status="Inactive"))))
+
+
+# ---------- option chain and implied volatility (thesis context) ----------
+
+class ChainStub(OrderStub):
+    def __init__(self, chains=(), iv=None):
+        super().__init__()
+        self.chains = list(chains)
+        self.iv = iv
+        self.mkt_cancelled = []
+
+    async def reqSecDefOptParamsAsync(self, sym, fut_exch, sec_type, con_id):
+        self.chain_req = (sym, fut_exch, sec_type, con_id)
+        return self.chains
+
+    def reqMktData(self, c, ticks="", snapshot=False):
+        self.mkt_ticks = ticks
+        return SimpleNamespace(impliedVolatility=self.iv)
+
+    def cancelMktData(self, c):
+        self.mkt_cancelled.append(c)
+
+
+def _chain(exchange, exps, strikes):
+    return SimpleNamespace(exchange=exchange, expirations=list(exps), strikes=list(strikes))
+
+
+async def test_option_chain_reads_smart_expiries_and_strikes():
+    ib = ChainStub(chains=[_chain("CBOE", ["20270115"], [1.0]),
+                           _chain("SMART", ["20270115", "20261218"], [95.0, 100.0, 105.0])])
+    broker = IBBroker(Mandate(mode="paper"), ib=ib)
+    exps, strikes = await broker.option_chain("AAPL")
+    assert exps == [date(2026, 12, 18), date(2027, 1, 15)]
+    assert strikes == [95.0, 100.0, 105.0]
+    assert ib.chain_req[0] == "AAPL" and ib.chain_req[2] == "STK"
+
+
+async def test_option_chain_empty_when_ib_has_none():
+    broker = IBBroker(Mandate(mode="paper"), ib=ChainStub(chains=[]))
+    assert await broker.option_chain("AAPL") == ([], [])
+
+
+async def test_implied_vol_is_percent_from_tick_106():
+    ib = ChainStub(iv=0.312)
+    broker = IBBroker(Mandate(mode="paper"), ib=ib)
+    assert await broker.implied_vol("AAPL") == pytest.approx(31.2)
+    assert ib.mkt_ticks == "106" and len(ib.mkt_cancelled) == 1
+
+
+async def test_implied_vol_none_when_ib_sends_nothing(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+    monkeypatch.setattr(ibmod, "_IV_WAIT_S", 0.05)
+    ib = ChainStub(iv=float("nan"))
+    broker = IBBroker(Mandate(mode="paper"), ib=ib)
+    assert await broker.implied_vol("AAPL") is None
+    assert len(ib.mkt_cancelled) == 1

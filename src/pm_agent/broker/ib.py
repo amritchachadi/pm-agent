@@ -84,6 +84,8 @@ _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
 _ADV_DAYS = 20
 _REQ_TIMEOUT_S = 15.0
 _OI_WAIT_S = 4.0
+# How long to wait for the underlying's implied volatility (generic tick 106).
+_IV_WAIT_S = 4.0
 STOP_CANCEL_TIMEOUT_S = 10.0  # how long place_exit waits for IB to confirm a stop cancel
 OCA_REDUCE_WITH_BLOCK = 2  # IB ocaType: a fill on one order reduces the others
 _PLACE_STOP_KINDS = {"STK", "FUT", "FOP"}
@@ -694,6 +696,36 @@ class IBBroker:
         if inst.kind in _OPTION_KINDS:
             return Liquidity(adv=None, spread_pct=spread, open_interest=await self._open_interest(inst))
         return Liquidity(adv=None, spread_pct=spread, open_interest=None)
+
+    async def option_chain(self, symbol: str) -> tuple[list[date], list[float]]:
+        """Listed expiries and strikes of ``symbol``'s US stock options (SMART), sorted.
+        ``([], [])`` if IB lists none."""
+        stk = await self._qualify(Stock(symbol, "SMART", "USD"))
+        chains = await asyncio.wait_for(
+            self._ib.reqSecDefOptParamsAsync(symbol, "", "STK", stk.conId), _REQ_TIMEOUT_S)
+        chain = next((ch for ch in chains if ch.exchange == "SMART"), None)
+        if chain is None:
+            return [], []
+        exps = sorted({datetime.strptime(e, "%Y%m%d").date() for e in chain.expirations})
+        return exps, sorted({float(k) for k in chain.strikes})
+
+    async def implied_vol(self, symbol: str) -> float | None:
+        """IB's implied volatility of ``symbol`` (generic tick 106), in percent; None if
+        none arrives within ``_IV_WAIT_S`` (e.g. no data for it)."""
+        c = await self._qualify(Stock(symbol, "SMART", "USD"))
+        t = self._ib.reqMktData(c, "106", snapshot=False)
+        try:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _IV_WAIT_S
+            while True:
+                v = _num(getattr(t, "impliedVolatility", None))
+                if v is not None and v > 0:
+                    return v * 100
+                if loop.time() >= deadline:
+                    return None
+                await asyncio.sleep(0.2)
+        finally:
+            self._ib.cancelMktData(c)
 
     # orders --------------------------------------------------------------------------
 

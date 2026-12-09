@@ -40,7 +40,7 @@ share) and a raw ref (``<ref>:stop`` / ``<ref>:stop2``) that is already open;
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pandas as pd
 
@@ -82,6 +82,8 @@ class FakeBroker:
         self.liquidities: dict[Instrument, Liquidity] = {}
         self.bar_frames: dict[str, pd.DataFrame] = {}
         self.index_bar_frames: dict[str, pd.DataFrame] = {}
+        self.chains: dict[str, tuple[list[date], list[float]]] = {}  # option_chain
+        self.ivs: dict[str, float] = {}  # implied_vol, percent
         self._positions: dict[Instrument, Position] = {}
         self._orders: dict[int, OpenOrder] = {}
         self._raw: dict[int, str] = {}  # order id -> raw IB orderRef (role suffix kept)
@@ -194,6 +196,12 @@ class FakeBroker:
 
     async def liquidity(self, inst: Instrument) -> Liquidity:
         return self.liquidities.get(inst, Liquidity(adv=None, spread_pct=None, open_interest=None))
+
+    async def option_chain(self, symbol: str) -> tuple[list[date], list[float]]:
+        return self.chains.get(symbol, ([], []))
+
+    async def implied_vol(self, symbol: str) -> float | None:
+        return self.ivs.get(symbol)
 
     async def executions(self, since: datetime | None) -> list[FillEvent]:
         """Every execution (agent and manual) at or after ``since``, oldest first,

@@ -35,7 +35,7 @@ side (SELL to close a debit spread, which reverses every leg's action).
 
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal, Protocol, runtime_checkable
 
 import pandas as pd
@@ -251,6 +251,14 @@ class Broker(Protocol):
         ...
 
     async def liquidity(self, inst: Instrument) -> Liquidity: ...
+
+    async def option_chain(self, symbol: str) -> tuple[list[date], list[float]]:
+        """Listed expiries and strikes of ``symbol``'s stock options, sorted."""
+        ...
+
+    async def implied_vol(self, symbol: str) -> float | None:
+        """The underlying's implied volatility in percent, or None if unavailable."""
+        ...
 
     async def place_entry(self, p: Proposal) -> list[int]:
         """Limit entry (+ GTC stop child for STK/FUT with a stop). Returns IB order IDs,

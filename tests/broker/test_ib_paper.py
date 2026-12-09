@@ -52,3 +52,17 @@ async def test_liquidity_SPY_adv_in_shares(broker):
     await broker.connect()
     liq = await broker.liquidity(Instrument(kind="STK", symbol="SPY"))
     assert liq.adv is not None and liq.adv > 10_000_000
+
+
+async def test_option_chain_AAPL_lists_expiries_and_strikes(broker):
+    await broker.connect()
+    exps, strikes = await broker.option_chain("AAPL")
+    assert len(exps) > 5 and len(strikes) > 20
+
+
+async def test_implied_vol_AAPL_is_plausible_or_unknown(broker):
+    # Delayed data may not carry implied volatility; None is allowed, nonsense is not.
+    await broker.connect()
+    iv = await broker.implied_vol("AAPL")
+    print(f"AAPL implied vol: {iv}")
+    assert iv is None or 5 < iv < 200

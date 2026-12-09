@@ -62,7 +62,8 @@ async def _index_last(broker: Broker, symbol: str) -> float | None:
     return v
 
 
-async def _spx(broker: Broker) -> pd.DataFrame | None:
+async def spx_bars(broker: Broker) -> pd.DataFrame | None:
+    """S&P 500 daily bars (SPX, else SPY as a proxy), or None."""
     for sym, kind in (("SPX", "IND"), ("SPY", "STK")):
         try:
             df = await broker.bars(sym, SPX_DAYS, kind=kind)  # type: ignore[arg-type]
@@ -87,14 +88,17 @@ async def build_backdrop(
     bars: dict[str, pd.DataFrame] | None = None,
     econ_fn: Callable[[date], Awaitable[list[str]]] = econ_events,
     earnings_fn: Callable[[list[str], date], Awaitable[dict[str, date]]] = earnings_dates,
+    spx: pd.DataFrame | None = None,
 ) -> Backdrop:
-    """``bars``: already-fetched universe bars (>= 50 each) to avoid a second fetch."""
+    """``bars``: already-fetched universe bars (>= 50 each) to avoid a second fetch.
+    ``spx``: already-fetched S&P 500 bars (fetched here if None)."""
     vix = await _index_last(broker, "VIX")
     tnx = await _index_last(broker, "TNX")
     us10y = None if tnx is None else (tnx / 10 if tnx > 20 else tnx)
     dxy = await _index_last(broker, "DXY")
 
-    spx = await _spx(broker)
+    if spx is None:
+        spx = await spx_bars(broker)
     if spx is None:
         spx_close = spx_ma50 = spx_ma200 = None
     else:

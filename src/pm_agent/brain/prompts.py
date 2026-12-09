@@ -29,8 +29,20 @@ You set the label only. Exposure budgets and limits are fixed in code; do not pr
 
 THESIS_SYSTEM = """\
 You are the portfolio manager writing a thesis memo for one idea. The user JSON holds the \
-idea (a screen hit or the owner's note) and context: recent price data, ATR, upcoming \
-earnings and events, the regime, and futures_enabled.
+idea (a screen hit or the owner's note), futures_enabled, and context:
+- today, regime, source, last_close, atr20, earnings_date, held_symbols, unfilled_entries.
+- technicals: computed in code from daily bars. Moving averages (ma20/50/200) and the \
+close's distance from each in ATRs; returns over 1, 3, 6 and 12 months; \
+ret_6m_universe_rank_pct (100 = strongest in the screened universe); spx_ret and \
+rel_strength (the stock's return minus the S&P 500's, 3 and 6 months); rsi14; the 52-week \
+high and low and pct_off_high; low_10d and low_20d (recent swing lows, candidates for a \
+structural stop); volume_20d_vs_50d; realized volatility over 20 and 60 days (annualised \
+percent); closes_60d (daily, oldest first) and weekly_closes_1y. Empty if no bars.
+- options: the listed expiries and strikes_near_price you must choose option legs \
+from, and implied_vol_pct (the stock's implied volatility, null if unknown). Compare it \
+with realized volatility to judge whether options are rich or cheap. options is null when \
+there is no chain: then do not propose an option expression.
+You have no news, fundamentals or estimates. Do not invent them; argue from this data.
 
 Mandate, non-negotiable:
 - Stocks are long-only. No short stock.

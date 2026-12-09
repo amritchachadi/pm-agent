@@ -513,3 +513,11 @@ async def test_futures_kw_overrides_context():
     a, b = (json.loads(c["user"]) for c in f.calls)
     assert a["futures_enabled"] is False and "futures_enabled" not in a["context"]
     assert b["futures_enabled"] is True
+
+
+def test_thesis_prompt_describes_the_context_it_gets():
+    s = prompts.THESIS_SYSTEM
+    for field in ("technicals", "closes_60d", "low_20d", "rel_strength", "options",
+                  "strikes_near_price", "implied_vol_pct"):
+        assert field in s, field
+    assert "recent price data" not in s  # the old, untrue promise
