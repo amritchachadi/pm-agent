@@ -38,8 +38,9 @@ rel_strength (the stock's return minus the S&P 500's, 3 and 6 months); rsi14; th
 high and low and pct_off_high; low_10d and low_20d (recent swing lows, candidates for a \
 structural stop); volume_20d_vs_50d; realized volatility over 20 and 60 days (annualised \
 percent); closes_60d (daily, oldest first) and weekly_closes_1y. Empty if no bars.
-- options: the listed expiries and strikes_near_price you must choose option legs \
-from, and implied_vol_pct (the stock's implied volatility, null if unknown). Compare it \
+- options: up to four standard monthly expiries, each with its own strikes_near_price \
+(the strikes actually listed for that expiry); choose an expiry from this list and \
+strikes only from that expiry's list. Also implied_vol_pct (the stock's implied volatility, null if unknown). Compare it \
 with realized volatility to judge whether options are rich or cheap. options is null when \
 there is no chain: then do not propose an option expression.
 You have no news, fundamentals or estimates. Do not invent them; argue from this data.

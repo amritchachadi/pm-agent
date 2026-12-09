@@ -705,14 +705,36 @@ async def test_thesis_context_ranks_6m_return_in_universe(tmp_path):
 
 async def test_thesis_context_has_option_chain(tmp_path):
     e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
-    e.broker.chains["AAA"] = ([date(2026, 12, 18), date(2027, 1, 15), date(2028, 1, 21)],
-                              [50.0, 95.0, 100.0, 105.0, 200.0])
+    e.broker.chains["AAA"] = ([date(2026, 12, 11), date(2026, 12, 18), date(2027, 1, 15),
+                               date(2028, 1, 21)], [50.0, 95.0, 97.5, 100.0, 105.0, 200.0])
+    e.broker.expiry_strikes[("AAA", date(2026, 12, 18))] = [95.0, 97.5, 100.0]
+    e.broker.expiry_strikes[("AAA", date(2027, 1, 15))] = [50.0, 95.0, 100.0, 105.0, 200.0]
     e.broker.ivs["AAA"] = 28.0
     await e.cycle.morning()
     o = e.llm.of(ThesisMemo)[0]["context"]["options"]
-    assert o["expiries"] == ["2026-12-18", "2027-01-15"]
-    assert 100.0 in o["strikes_near_price"] and 200.0 not in o["strikes_near_price"]
+    # weeklies (12/11) and expiries past the window (2028) are left out; strikes are
+    # the ones listed for that expiry
+    assert o["expiries"] == [
+        {"expiry": "2026-12-18", "strikes_near_price": [95.0, 97.5, 100.0]},
+        {"expiry": "2027-01-15", "strikes_near_price": [95.0, 100.0, 105.0]},
+    ]
     assert o["implied_vol_pct"] == 28.0
+
+
+async def test_option_strikes_failure_skips_that_expiry(tmp_path):
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    e.broker.chains["AAA"] = ([date(2026, 12, 18), date(2027, 1, 15)], [100.0])
+    real = e.broker.option_strikes
+
+    async def flaky(symbol, expiry):
+        if expiry == date(2026, 12, 18):
+            raise TimeoutError("slow")
+        return await real(symbol, expiry)
+
+    e.broker.option_strikes = flaky
+    await e.cycle.morning()
+    o = e.llm.of(ThesisMemo)[0]["context"]["options"]
+    assert [x["expiry"] for x in o["expiries"]] == ["2027-01-15"]
 
 
 async def test_thesis_context_options_none_without_chain(tmp_path):

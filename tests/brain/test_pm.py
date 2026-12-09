@@ -521,3 +521,4 @@ def test_thesis_prompt_describes_the_context_it_gets():
                   "strikes_near_price", "implied_vol_pct"):
         assert field in s, field
     assert "recent price data" not in s  # the old, untrue promise
+    assert "monthly" in s and "its own" in s  # strikes are listed per expiry

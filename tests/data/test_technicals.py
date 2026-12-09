@@ -106,20 +106,41 @@ def test_snapshot_empty_frame_is_empty_dict():
 
 # ---------- option context ----------
 
-def test_option_context_keeps_strikes_near_price_and_expiries_in_window():
-    from datetime import date
-    exps = [date(2026, 12, 11), date(2027, 1, 15), date(2027, 3, 19), date(2027, 9, 17)]
-    strikes = [50.0, 80.0, 95.0, 100.0, 105.0, 120.0, 200.0]
-    ctx = option_context(exps, strikes, close=100.0, today=date(2026, 12, 9),
-                         implied_vol_pct=31.2, max_days=200, strike_band_pct=25.0)
-    assert ctx["expiries"] == ["2026-12-11", "2027-01-15", "2027-03-19"]
-    assert ctx["strikes_near_price"] == [80.0, 95.0, 100.0, 105.0, 120.0]
+from datetime import date  # noqa: E402
+
+from pm_agent.data.technicals import monthly_expiries  # noqa: E402
+
+
+def test_monthly_expiries_are_third_fridays_in_window():
+    exps = [date(2026, 12, 11), date(2026, 12, 18), date(2026, 12, 24),
+            date(2027, 1, 15), date(2027, 1, 22), date(2027, 2, 19), date(2027, 3, 19),
+            date(2027, 4, 16), date(2027, 6, 18), date(2027, 9, 17)]
+    got = monthly_expiries(exps, today=date(2026, 12, 9), min_days=7, max_days=200,
+                           limit=4)
+    assert got == [date(2026, 12, 18), date(2027, 1, 15), date(2027, 2, 19),
+                   date(2027, 3, 19)]
+
+
+def test_monthly_expiry_moves_to_thursday_before_a_holiday_friday():
+    # When the third Friday is an exchange holiday the monthly expires on the Thursday
+    # before: a Thursday on the 14th-20th with no Friday expiry the next day counts.
+    exps = [date(2027, 6, 17), date(2027, 6, 25)]
+    got = monthly_expiries(exps, today=date(2027, 5, 1), min_days=10, max_days=200)
+    assert got == [date(2027, 6, 17)]
+
+
+def test_option_context_lists_strikes_per_expiry_near_price():
+    by_exp = {date(2027, 1, 15): [50.0, 80.0, 95.0, 100.0, 105.0, 120.0, 200.0],
+              date(2027, 2, 19): [90.0, 100.0, 110.0]}
+    ctx = option_context(by_exp, close=100.0, implied_vol_pct=31.2, strike_band_pct=25.0)
+    assert ctx["expiries"] == [
+        {"expiry": "2027-01-15", "strikes_near_price": [80.0, 95.0, 100.0, 105.0, 120.0]},
+        {"expiry": "2027-02-19", "strikes_near_price": [90.0, 100.0, 110.0]},
+    ]
     assert ctx["implied_vol_pct"] == 31.2
 
 
 def test_option_context_unknown_iv_is_flagged():
-    from datetime import date
-    ctx = option_context([date(2027, 1, 15)], [100.0], close=100.0,
-                         today=date(2026, 12, 9), implied_vol_pct=None)
+    ctx = option_context({date(2027, 1, 15): [100.0]}, close=100.0, implied_vol_pct=None)
     assert ctx["implied_vol_pct"] is None
     assert "unknown" in ctx["note"]

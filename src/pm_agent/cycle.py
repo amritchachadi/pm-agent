@@ -40,7 +40,7 @@ from pm_agent.broker.base import Broker
 from pm_agent.config import Settings
 from pm_agent.data.backdrop import Backdrop, build_backdrop, spx_bars
 from pm_agent.data.calendars import DEFAULT_CFG, earnings_dates, econ_events
-from pm_agent.data.technicals import option_context, snapshot
+from pm_agent.data.technicals import monthly_expiries, option_context, snapshot
 from pm_agent.data.universe import fetch_bars, load_universe
 from pm_agent.execution.executor import Executor
 from pm_agent.models import (
@@ -282,18 +282,27 @@ class PMCycle:
         if close is None:
             return None
         try:
-            exps, strikes = await self._broker.option_chain(sym)
+            exps, _ = await self._broker.option_chain(sym)
         except Exception as e:  # noqa: BLE001 - the memo goes ahead without it
             log.warning("option chain for %s failed: %r", sym, e)
             return None
-        if not exps or not strikes:
+        by_expiry: dict[date, list[float]] = {}
+        for exp in monthly_expiries(exps, today=today):
+            try:
+                listed = await self._broker.option_strikes(sym, exp)
+            except Exception as e:  # noqa: BLE001 - leave that expiry out
+                log.warning("option strikes for %s %s failed: %r", sym, exp, e)
+                continue
+            if listed:
+                by_expiry[exp] = listed
+        if not by_expiry:
             return None
         try:
             iv = await self._broker.implied_vol(sym)
         except Exception as e:  # noqa: BLE001
             log.warning("implied vol for %s failed: %r", sym, e)
             iv = None
-        return option_context(exps, strikes, close=close, today=today, implied_vol_pct=iv)
+        return option_context(by_expiry, close=close, implied_vol_pct=iv)
 
     # -- portfolio ---------------------------------------------------------------------
 

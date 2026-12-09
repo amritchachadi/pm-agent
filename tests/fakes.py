@@ -84,6 +84,7 @@ class FakeBroker:
         self.index_bar_frames: dict[str, pd.DataFrame] = {}
         self.chains: dict[str, tuple[list[date], list[float]]] = {}  # option_chain
         self.ivs: dict[str, float] = {}  # implied_vol, percent
+        self.expiry_strikes: dict[tuple[str, date], list[float]] = {}  # option_strikes
         self._positions: dict[Instrument, Position] = {}
         self._orders: dict[int, OpenOrder] = {}
         self._raw: dict[int, str] = {}  # order id -> raw IB orderRef (role suffix kept)
@@ -199,6 +200,11 @@ class FakeBroker:
 
     async def option_chain(self, symbol: str) -> tuple[list[date], list[float]]:
         return self.chains.get(symbol, ([], []))
+
+    async def option_strikes(self, symbol: str, expiry: date) -> list[float]:
+        """Per-expiry strikes if scripted, else the chain's union."""
+        per = self.expiry_strikes.get((symbol, expiry))
+        return per if per is not None else self.chains.get(symbol, ([], []))[1]
 
     async def implied_vol(self, symbol: str) -> float | None:
         return self.ivs.get(symbol)

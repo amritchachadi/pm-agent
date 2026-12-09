@@ -743,6 +743,15 @@ class IBBroker:
         exps = sorted({datetime.strptime(e, "%Y%m%d").date() for e in chain.expirations})
         return exps, sorted({float(k) for k in chain.strikes})
 
+    async def option_strikes(self, symbol: str, expiry: date) -> list[float]:
+        """Strikes actually listed for ``symbol``'s calls expiring ``expiry`` (SMART),
+        sorted. The chain's strike list is a union over all expiries; this is not."""
+        c = Option(symbol, expiry.strftime("%Y%m%d"), right="C", exchange="SMART",
+                   currency="USD")
+        details = await asyncio.wait_for(self._ib.reqContractDetailsAsync(c),
+                                         _REQ_TIMEOUT_S)
+        return sorted({float(d.contract.strike) for d in details})
+
     async def implied_vol(self, symbol: str) -> float | None:
         """IB's implied volatility of ``symbol`` (generic tick 106), in percent; None if
         none arrives within ``_IV_WAIT_S`` (e.g. no data for it)."""

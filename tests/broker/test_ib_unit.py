@@ -1027,3 +1027,23 @@ async def test_live_spread_quote_falls_back_to_legs_when_combo_is_empty():
     q = await broker.quote(ACN_SPREAD)
     assert q.mid == pytest.approx(5.2)
     assert ib.ticker_reqs[0] == "BAG"
+
+
+class StrikesStub(OrderStub):
+    def __init__(self, strikes):
+        super().__init__()
+        self.strikes = strikes
+        self.details_req = None
+
+    async def reqContractDetailsAsync(self, c):
+        self.details_req = c
+        return [SimpleNamespace(contract=SimpleNamespace(strike=k)) for k in self.strikes]
+
+
+async def test_option_strikes_lists_one_expiry_from_contract_details():
+    ib = StrikesStub([105.0, 95.0, 100.0, 100.0])
+    broker = IBBroker(Mandate(mode="paper"), ib=ib)
+    assert await broker.option_strikes("AAPL", date(2027, 1, 15)) == [95.0, 100.0, 105.0]
+    c = ib.details_req
+    assert (c.secType, c.symbol, c.lastTradeDateOrContractMonth, c.right, c.exchange) == \
+        ("OPT", "AAPL", "20270115", "C", "SMART")

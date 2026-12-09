@@ -6,7 +6,7 @@ in code so Claude reasons from evidence instead of guessing levels.
 """
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date
 
 import numpy as np
@@ -121,20 +121,35 @@ def snapshot(df: pd.DataFrame, *, spx: pd.DataFrame | None = None,
     return out
 
 
-def option_context(expiries: Iterable[date], strikes: Iterable[float], *, close: float,
-                   today: date, implied_vol_pct: float | None, max_days: int = 200,
-                   strike_band_pct: float = 25.0) -> dict:
-    """The listed expiries (today to ``max_days`` out) and strikes within
-    ``strike_band_pct`` of ``close`` that the memo must choose legs from, plus the
-    underlying's implied volatility (None: unknown)."""
-    exps = sorted(e for e in set(expiries) if 0 <= (e - today).days <= max_days)
+def monthly_expiries(expiries: Iterable[date], *, today: date, min_days: int = 10,
+                     max_days: int = 200, limit: int = 4) -> list[date]:
+    """The standard monthly expiries (third Friday, or the Thursday before when that
+    Friday is a holiday) ``min_days`` to ``max_days`` out, nearest first, at most
+    ``limit``. Monthlies carry the full strike ladder; weeklies often do not."""
+    all_ = set(expiries)
+
+    def monthly(e: date) -> bool:
+        if e.weekday() == 4:
+            return 15 <= e.day <= 21
+        return (e.weekday() == 3 and 14 <= e.day <= 20
+                and date.fromordinal(e.toordinal() + 1) not in all_)
+
+    picks = sorted(e for e in all_ if monthly(e) and min_days <= (e - today).days <= max_days)
+    return picks[:limit]
+
+
+def option_context(strikes_by_expiry: Mapping[date, Iterable[float]], *, close: float,
+                   implied_vol_pct: float | None, strike_band_pct: float = 25.0) -> dict:
+    """For each expiry, the strikes listed for it within ``strike_band_pct`` of
+    ``close``, plus the underlying's implied volatility (None: unknown)."""
     lo, hi = close * (1 - strike_band_pct / 100), close * (1 + strike_band_pct / 100)
-    near = sorted({float(s) for s in strikes if lo <= s <= hi})
+    exps = [{"expiry": e.isoformat(),
+             "strikes_near_price": sorted({float(k) for k in ks if lo <= k <= hi})}
+            for e, ks in sorted(strikes_by_expiry.items())]
     iv = _f(implied_vol_pct, 1)
-    note = ("Choose option legs only from these expiries and strikes."
-            if iv is not None else
-            "Choose option legs only from these expiries and strikes. Implied volatility "
-            "is unknown: you cannot tell rich from cheap, so prefer stock unless the "
-            "case for an option holds without it.")
-    return {"expiries": [e.isoformat() for e in exps], "strikes_near_price": near,
-            "implied_vol_pct": iv, "note": note}
+    note = ("Choose option legs only from these expiries and, for each, only its listed "
+            "strikes.")
+    if iv is None:
+        note += (" Implied volatility is unknown: you cannot tell rich from cheap, so "
+                 "prefer stock unless the case for an option holds without it.")
+    return {"expiries": exps, "implied_vol_pct": iv, "note": note}

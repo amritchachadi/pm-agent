@@ -256,6 +256,10 @@ class Broker(Protocol):
         """Listed expiries and strikes of ``symbol``'s stock options, sorted."""
         ...
 
+    async def option_strikes(self, symbol: str, expiry: date) -> list[float]:
+        """Strikes listed for ``symbol``'s options expiring ``expiry``, sorted."""
+        ...
+
     async def implied_vol(self, symbol: str) -> float | None:
         """The underlying's implied volatility in percent, or None if unavailable."""
         ...

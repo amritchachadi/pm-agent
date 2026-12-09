@@ -87,3 +87,15 @@ async def test_spread_quote_AAPL_call_spread_has_mid(broker):
     q = await broker.quote(spread)
     print(f"AAPL {exp} {k1}/{k2} call spread: bid {q.bid} ask {q.ask}")
     assert q.mid is not None and 0 < q.mid < k2 - k1
+
+
+async def test_option_strikes_for_a_monthly_AAPL_expiry(broker):
+    from datetime import date as _d
+
+    from pm_agent.data.technicals import monthly_expiries
+    await broker.connect()
+    exps, union = await broker.option_chain("AAPL")
+    (exp,) = monthly_expiries(exps, today=_d.today(), limit=1)
+    listed = await broker.option_strikes("AAPL", exp)
+    print(f"AAPL {exp}: {len(listed)} strikes listed, {len(union)} in the chain union")
+    assert len(listed) > 10 and set(listed) <= set(union)
