@@ -421,6 +421,8 @@ class PMCycle:
         rets_6m = [r for r in (_ret_6m(bars.get(u)) for u in universe) if r is not None]
         cap = 2 * s.limits.max_proposals_per_cycle
         fe = s.limits.futures_enabled and nav >= s.limits.futures_min_nav_usd
+        risk_budget = round(nav * s.limits.risk_per_trade_pct / 100, 2)
+        max_position = round(nav * s.limits.max_position_pct / 100, 2)
         self.candidates = []
         for idea, sym, source in ideas:
             if len(self.candidates) >= cap:
@@ -432,6 +434,7 @@ class PMCycle:
                    "last_close": last, "atr20": atr,
                    "earnings_date": backdrop.earnings.get(sym), "held_symbols": held,
                    "unfilled_entries": unfilled,
+                   "risk_budget_usd": risk_budget, "max_position_usd": max_position,
                    "technicals": snapshot(df, spx=spx,
                                           ret_6m_rank_pct=_rank_pct(_ret_6m(df), rets_6m))
                    if df is not None else {},

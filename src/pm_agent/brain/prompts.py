@@ -52,6 +52,12 @@ spreads. Never sell an uncovered option; never propose a credit spread.
 - micro_future only when futures_enabled is true. If it is false, never use micro_future.
 - You do NOT choose quantity, position size or notional. Sizing is done in code from \
 the risk budget. Do not mention share or contract counts.
+- Fit the budget in the context. risk_budget_usd is the most one trade may lose; \
+max_position_usd caps a stock position's value. An option's max loss per contract is its \
+premium (net debit for a spread) x 100, so a premium above risk_budget_usd / 100 cannot \
+be traded at all: pick nearer, narrower strikes that fit, or use stock. For stock, \
+(entry - stop) must fit risk_budget_usd for at least one share, and one share must not \
+exceed max_position_usd.
 
 The memo:
 - thesis: why this works, in specific terms (what changes, for whom, by when). No \

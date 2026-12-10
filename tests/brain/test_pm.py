@@ -278,6 +278,12 @@ def test_thesis_prompt_states_mandate():
         assert needle in s, needle
 
 
+def test_thesis_prompt_ties_option_cost_to_risk_budget():
+    s = prompts.THESIS_SYSTEM
+    assert "risk_budget_usd" in s and "max_position_usd" in s
+    assert "100" in s  # premium per contract = price x 100
+
+
 def test_risk_prompt_argues_against():
     s = prompts.RISK_OFFICER_SYSTEM.lower()
     for needle in ("crowd", "earnings", "correlat", "liquidity", "reject"):

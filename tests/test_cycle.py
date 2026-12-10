@@ -715,6 +715,16 @@ async def test_thesis_context_has_technical_snapshot(tmp_path):
     assert len(t["closes_60d"]) == 60
 
 
+async def test_thesis_context_states_dollar_risk_budget(tmp_path):
+    # NAV 5,000 at the default 1% risk and 20% position cap: the memo must know an
+    # option's whole premium has to fit in 50 USD, or sizing will drop it.
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
+    await e.cycle.morning()
+    ctx = e.llm.of(ThesisMemo)[0]["context"]
+    assert ctx["risk_budget_usd"] == pytest.approx(50.0)
+    assert ctx["max_position_usd"] == pytest.approx(1000.0)
+
+
 async def test_thesis_context_has_relative_strength_vs_spx(tmp_path):
     e = Env(tmp=tmp_path, watchlist=("AAA",), universe=())
     e.broker.set_index_bars("SPX", make_bars(trend(260, 0.0001)))
