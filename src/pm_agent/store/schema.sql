@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proposals_state ON proposals(state);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nav (
+    date TEXT PRIMARY KEY,
+    nav_usd REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journal (
+    date TEXT PRIMARY KEY,
+    text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    date TEXT PRIMARY KEY,
+    tokens INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS flags (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);

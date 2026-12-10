@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for pm-agent (example). Before using it:
+
+  1. Replace every /Users/YOU/FinDev/pm-agent with your project folder, and
+     /Users/YOU/.local/bin/uv with the output of `which uv`.
+  2. Create the log folder:  mkdir -p /Users/YOU/FinDev/pm-agent/logs
+  3. Copy it:  cp ops/com.pm-agent.plist ~/Library/LaunchAgents/
+  4. Start:    launchctl load ~/Library/LaunchAgents/com.pm-agent.plist
+     Stop:     launchctl unload ~/Library/LaunchAgents/com.pm-agent.plist
+
+  KeepAlive restarts the agent only if it crashes (non-zero exit). A normal stop
+  (unload, SIGTERM) is not restarted. After a wrong-account or wrong-mode stop the
+  process stays up with its jobs stopped, so launchd does not loop: fix the problem,
+  then unload and load again.
+
+  Secrets stay in .env (Telegram). Do not put secrets in this file unless you must:
+  if you use ANTHROPIC_API_KEY instead of `ant auth login`, add it under
+  EnvironmentVariables in your COPY in ~/Library/LaunchAgents (never in the repo),
+  and run `chmod 600` on that copy.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pm-agent</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOU/.local/bin/uv</string>
+        <string>run</string>
+        <string>python</string>
+        <string>-m</string>
+        <string>pm_agent</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/YOU/FinDev/pm-agent</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/YOU/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <!-- At most one restart every 60 s if it keeps crashing. -->
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+
+    <!-- The agent's own rotating log is logs/pm-agent.log. These two files catch
+         console output and crashes; they are not rotated. -->
+    <key>StandardOutPath</key>
+    <string>/Users/YOU/FinDev/pm-agent/logs/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/FinDev/pm-agent/logs/launchd.err.log</string>
+</dict>
+</plist>

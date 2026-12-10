@@ -1,0 +1,44 @@
+# IBC settings for pm-agent (paper trading through IB Gateway). EXAMPLE ONLY.
+#
+# The authority is IBC's own sample config.ini that ships with IBC
+# (https://github.com/IbcAlpha/IBC, file resources/config.ini). Start from that file
+# and change only the settings below. If a name here differs from IBC's sample, IBC's
+# sample wins.
+#
+# Put your copy where IBC expects it (by default ~/ibc/config.ini), NOT in this repo.
+# Fill in the login on your Mac only and never commit it. chmod 600 the file.
+
+# --- Login ---------------------------------------------------------------------------
+# Your PAPER trading username and password. Leave blank here; fill in only in your
+# local copy.
+IbLoginId=
+IbPassword=
+
+# paper or live. pm-agent ships in paper mode; live is the owner's change only
+# (with mode/live_trading/ib_port in config/mandate.yaml and port 4001 below).
+TradingMode=paper
+
+# Paper accounts show a warning dialog at login; accept it automatically.
+AcceptNonBrokerageAccountWarning=yes
+
+# --- API -----------------------------------------------------------------------------
+# The agent sends orders, so the API must NOT be read-only.
+ReadOnlyApi=no
+
+# API port: 4002 is IB Gateway's paper port (4001 is live). Must match ib_port in
+# config/mandate.yaml.
+OverrideTwsApiPort=4002
+
+# Only local programs may connect (the agent runs on this Mac). Also set the trusted
+# IP 127.0.0.1 in IB Gateway: Configure > Settings > API > Settings.
+AcceptIncomingConnectionAction=reject
+
+# --- Sessions ------------------------------------------------------------------------
+# If you log in elsewhere (TWS, Client Portal, IBKR Mobile) with the same user, this
+# session stays primary. See IBC's sample for the other choices.
+ExistingSessionDetectedAction=primary
+
+# --- Daily restart -------------------------------------------------------------------
+# IB Gateway restarts once a day. Set the auto-restart time outside US market hours,
+# using the setting IBC's sample config.ini describes for your IBC version, or in IB
+# Gateway itself: Configure > Settings > Lock and Exit. pm-agent reconnects on its own.

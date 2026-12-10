@@ -1,0 +1,36 @@
+[project]
+name = "pm-agent"
+version = "0.1.0"
+description = "PM agent: proposes risk-sized IBKR trades, places them only after Telegram approval"
+authors = [
+    { name = "amritchachadi", email = "60571974+amritchachadi@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.18.0",
+    "exchange-calendars>=4.13.4",
+    "httpx>=0.28.1",
+    "ib-async>=3.1.0",
+    "pandas>=3.1.2",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "python-telegram-bot>=22.8",
+    "pyyaml>=6.0.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["paper: needs a live IB paper gateway (deselect with -m 'not paper')"]

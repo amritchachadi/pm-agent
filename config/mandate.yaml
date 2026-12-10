@@ -1,0 +1,11 @@
+mode: paper
+live_trading: false
+allow_us_etfs: false
+long_only_stocks: true
+ib_host: 127.0.0.1
+ib_port: 4002
+ib_client_id: 17
+approval_expiry_min: 30
+expiry_propose_days: 5
+expiry_force_days: 1
+llm_daily_token_budget: 2000000
