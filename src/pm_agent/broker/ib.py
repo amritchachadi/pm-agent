@@ -83,6 +83,10 @@ _EXIT_KINDS = {"exit", "trim", "expiry_close"}
 _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
 _ADV_DAYS = 20
 _REQ_TIMEOUT_S = 15.0
+# Delayed option quotes can come back empty (e.g. at 14:45 Dublin, the delayed feed has
+# only just reached the 09:30 ET open): ask each spread leg up to this many times.
+_LEG_QUOTE_TRIES = 5
+_LEG_RETRY_S = 2.0
 _OI_WAIT_S = 4.0
 # How long to wait for the underlying's implied volatility (generic tick 106).
 _IV_WAIT_S = 4.0
@@ -679,9 +683,22 @@ class IBBroker:
         legs = []
         for leg, c in zip(inst.legs, spread_leg_contracts(inst), strict=True):
             q = await self._qualify(c)
-            (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(q), _REQ_TIMEOUT_S)
-            legs.append((leg.ratio, ticker_to_quote(t)))
+            legs.append((leg.ratio, await self._leg_quote(q)))
         return spread_quote_from_legs(legs)
+
+    async def _leg_quote(self, c: Contract) -> Quote:
+        """A leg's quote, asked again (``_LEG_QUOTE_TRIES`` times, ``_LEG_RETRY_S`` apart)
+        while its bid or ask is missing; the last answer if none is complete."""
+        for i in range(_LEG_QUOTE_TRIES):
+            if i:
+                await asyncio.sleep(_LEG_RETRY_S)
+            (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(c), _REQ_TIMEOUT_S)
+            q = ticker_to_quote(t)
+            if q.bid is not None and q.ask is not None:
+                return q
+        log.info("no complete quote for %s after %d tries", c.localSymbol or c.symbol,
+                 _LEG_QUOTE_TRIES)
+        return q
 
     async def bars(self, symbol: str, days: int,
                    kind: Literal["STK", "IND"] = "STK") -> pd.DataFrame:

@@ -565,15 +565,45 @@ async def test_duplicate_agent_holding_drops_candidate(tmp_path):
     assert any(d["stage"] == "duplicate" and "holds" in d["reason"] for d in e.dropped())
 
 
-async def test_stock_entry_far_from_market_dropped(tmp_path):
-    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s, entry=110.0,
-                                                                            stop=104.0)),
+async def test_stock_market_run_above_entry_dropped(tmp_path):
+    # Market 100, entry 90: buying now would chase an 11% move past the memo's price.
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s, entry=90.0,
+                                                                            stop=85.0)),
                   risk=PASS)
     e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
     await e.cycle.morning()
     await e.cycle.proposals()
     assert e.submitted() == []
     assert any("entry far from market" in d["reason"] for d in e.dropped())
+    assert llm.of(RiskVerdict) == []
+
+
+async def test_stock_market_below_entry_buys_at_market(tmp_path):
+    # Market 100 sits 3% under the memo's 103 entry, above its 95 stop: a better price
+    # for the same idea, so the limit (and the sizing entry) move down to the mid.
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s, entry=103.0,
+                                                                            stop=95.0)),
+                  risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (p,) = e.submitted()
+    assert p.limit_price == pytest.approx(100.0)
+    assert p.memo.entry == pytest.approx(100.0)
+    assert p.stop_price == pytest.approx(95.0)
+    assert p.max_loss_usd == pytest.approx(p.qty * 5.0)
+
+
+async def test_stock_market_at_or_below_stop_dropped(tmp_path):
+    # Market 100 is already under the memo's 101 stop: the idea is invalidated.
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s, entry=106.0,
+                                                                            stop=101.0)),
+                  risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert e.submitted() == []
+    assert any(d["stage"] == "quote" and "stop" in d["reason"] for d in e.dropped())
     assert llm.of(RiskVerdict) == []
 
 

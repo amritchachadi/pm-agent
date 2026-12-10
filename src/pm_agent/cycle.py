@@ -530,7 +530,16 @@ class PMCycle:
             if mid is None:
                 return "quote", "no quote"
             tol = s.limits.price_tolerance_stock_pct
-            if abs(memo.entry - mid) / mid * 100 > tol:
+            if memo.stop is not None and mid <= memo.stop:
+                return "quote", (f"market at or below the stop: mid {mid:.2f} vs stop "
+                                 f"{memo.stop:g}")
+            if mid < memo.entry:
+                # A cheaper fill for the same idea: buy at the mid, same stop, so the risk
+                # per share shrinks. Only a market that has run above the entry is chased.
+                px = round(mid, 2)
+                memo = memo.model_copy(update={"entry": px})
+                limit = px
+            elif (mid - memo.entry) / mid * 100 > tol:
                 return "quote", (f"entry far from market: {memo.entry:g} vs mid {mid:.2f} "
                                  f"(> {tol:g}%)")
         size = size_trade(memo, inst, pf.nav_usd, s.limits)

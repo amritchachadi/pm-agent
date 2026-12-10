@@ -1029,6 +1029,46 @@ async def test_live_spread_quote_falls_back_to_legs_when_combo_is_empty():
     assert ib.ticker_reqs[0] == "BAG"
 
 
+class SlowLegsStub(SpreadQuoteStub):
+    """Leg tickers come back empty the first ``empty_first`` times each leg is asked
+    (as delayed option data does at the open), then with the scripted quote."""
+
+    def __init__(self, leg_quotes, empty_first):
+        super().__init__(leg_quotes)
+        self.empty_first = empty_first
+        self.asks: dict[float, int] = {}
+
+    async def reqTickersAsync(self, c):
+        if c.secType != "BAG":
+            n = self.asks.get(c.strike, 0)
+            self.asks[c.strike] = n + 1
+            if n < self.empty_first:
+                self.ticker_reqs.append(c.secType)
+                return [Ticker(contract=c)]
+        return await super().reqTickersAsync(c)
+
+
+async def test_spread_leg_quotes_are_retried_until_both_sides_arrive(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowLegsStub({255.0: (8.0, 8.4), 275.0: (2.9, 3.1)}, empty_first=2)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(ACN_SPREAD)
+    assert q.bid == pytest.approx(4.9) and q.ask == pytest.approx(5.5)
+
+
+async def test_spread_leg_quote_retries_are_bounded(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowLegsStub({255.0: (8.0, 8.4), 275.0: (2.9, 3.1)}, empty_first=99)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(ACN_SPREAD)
+    assert q.mid is None
+    assert ib.asks[255.0] == ibmod._LEG_QUOTE_TRIES
+
+
 class StrikesStub(OrderStub):
     def __init__(self, strikes):
         super().__init__()
