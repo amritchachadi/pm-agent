@@ -835,3 +835,13 @@ async def test_no_summary_when_something_is_proposed(env):
     await env.cycle.proposals()
     assert env.submitted()
     assert not any("No entry proposals" in t for t in env.notes.texts)
+
+
+async def test_risk_officer_is_told_the_account_mode(tmp_path):
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=REJECT)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (ro,) = e.llm.of(RiskVerdict)
+    assert ro["mode"] == e.cycle._settings.mandate.mode

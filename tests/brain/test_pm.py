@@ -528,3 +528,28 @@ def test_thesis_prompt_describes_the_context_it_gets():
         assert field in s, field
     assert "recent price data" not in s  # the old, untrue promise
     assert "monthly" in s and "its own" in s  # strikes are listed per expiry
+
+
+def test_journal_prompt_never_invents_holdings():
+    s = prompts.JOURNAL_SYSTEM.lower()
+    assert "complete record" in s  # positions and fills come from the broker
+    assert "never infer" in s
+    assert "fees" in s and "currency" in s  # NAV drift with no positions
+
+
+def test_regime_prompt_does_not_halt_on_journal_speculation():
+    s = prompts.REGIME_SYSTEM.lower()
+    assert "reconciled" in s and "speculation" in s
+
+
+def test_risk_prompt_has_paper_mode_allowance():
+    s = prompts.RISK_OFFICER_SYSTEM.lower()
+    assert "mode is paper" in s and "risk_off" in s
+    assert "live" in s  # the allowance is paper-only
+
+
+async def test_risk_officer_sends_mode():
+    f = FakeLLM(RiskVerdict(decision="pass", reasons=[]))
+    rv = RegimeView(regime="risk_off", summary="s", key_risks=[])
+    await pm.risk_officer(f, memo(), portfolio(), rv, mode="paper")
+    assert json.loads(f.calls[0]["user"])["mode"] == "paper"

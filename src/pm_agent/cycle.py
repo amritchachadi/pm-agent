@@ -552,7 +552,7 @@ class PMCycle:
         liquidity = await self._broker.liquidity(inst)
         ctx = self._risk_context(c, quote, liquidity)
         verdict = await pm.risk_officer(self._llm, memo, pf, self.regime,  # type: ignore[arg-type]
-                                        context=ctx)
+                                        context=ctx, mode=s.mandate.mode)
         if verdict is None:
             return "risk_officer", "risk officer unavailable (LLM failed or refused)"
         if verdict.decision != "pass":

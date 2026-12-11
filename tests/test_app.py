@@ -123,6 +123,11 @@ def make_app(tmp_path, clock: FakeClock, broker: FakeBroker | None = None) -> Ap
         sleep=clock.sleep,
     )
     app.build()
+
+    async def no_morning():  # a late start catches the meeting up; it needs no LLM here
+        return None
+
+    app.cycle.morning = no_morning  # type: ignore[method-assign]
     clock.app = app
     app.fake_broker = broker  # type: ignore[attr-defined]
     app.fake_notes = holder["n"]  # type: ignore[attr-defined]
@@ -191,6 +196,7 @@ async def test_reconnect_reconciles_before_next_action(tmp_path):
     clock.until = ny(2026, 12, 8, 12, 45)
     await app.run()
 
+    order = [o for o in order if o[0] in ("reconcile", "review")]  # not the catch-up
     names = [n for n, _ in order]
     assert names == ["reconcile", "reconcile", "review"]
     reconnect_t, review_t = order[1][1], order[2][1]
@@ -411,12 +417,12 @@ async def test_account_safety_error_after_disconnect_stops_jobs(tmp_path):
     clock.until = ny(2026, 12, 8, 16, 45)
     await app.run()
     assert fb.connects == 2
-    assert ran == []  # 12:30 onwards never ran
+    assert [n for n, t in ran if t > ny(2026, 12, 8, 11, 0)] == []  # 12:30 on never ran
     assert "AccountSafetyError" in app.fake_notes.joined()
 
 
 async def test_job_exception_does_not_kill_loop(tmp_path):
-    clock = FakeClock(ny(2026, 12, 8, 9, 50))  # started after proposals: never back-run
+    clock = FakeClock(ny(2026, 12, 8, 9, 50))  # started after proposals: caught up
     app = make_app(tmp_path, clock)
     ran: list = []
     record_jobs(app, ran)
@@ -428,7 +434,8 @@ async def test_job_exception_does_not_kill_loop(tmp_path):
     clock.until = ny(2026, 12, 9, 8, 31)
     await app.run()
     names = [n for n, _ in ran]
-    assert names == ["eod_cancel", "journal", "morning"]  # 12:30/15:00 reviews raised
+    assert names == ["morning", "proposals", "eod_cancel", "journal",
+                     "morning"]  # 12:30/15:00 reviews raised
     assert app.fake_notes.joined().count("review failed") == 2
     assert ran[-1][1] >= ny(2026, 12, 9, 8, 30)  # the next day's timetable was built
 
@@ -856,3 +863,43 @@ async def test_eod_job_verifies_stops_after_cancelling_entries(tmp_path):
     app.executor.verify_stops = verify_stops  # type: ignore[method-assign]
     await app._job_eod_cancel()
     assert calls == ["eod_cancel", "verify_stops"]
+
+
+# --- missed morning meeting is caught up ------------------------------------------------
+
+async def _jobs_run(tmp_path, start: datetime, until: datetime) -> list[str]:
+    clock = FakeClock(start)
+    app = make_app(tmp_path, clock)
+    ran: list = []
+    record_jobs(app, ran)
+    clock.until = until
+    await app.run()
+    return [(n, t.astimezone(NY).strftime("%H:%M")) for n, t in ran]
+
+
+async def test_start_after_missed_morning_runs_it_before_proposals(tmp_path):
+    """Gateway down at 08:30: the morning meeting (regime) runs on start, then 09:45."""
+    ran = await _jobs_run(tmp_path, ny(2026, 12, 8, 9, 0), ny(2026, 12, 8, 10, 0))
+    assert ran == [("morning", "09:00"), ("proposals", "09:45")]
+
+
+async def test_start_after_missed_proposals_catches_both_up(tmp_path):
+    """Down through 09:45 (IB outage), back at 10:20: morning then proposals, at once."""
+    ran = await _jobs_run(tmp_path, ny(2026, 12, 8, 10, 20), ny(2026, 12, 8, 10, 30))
+    assert ran == [("morning", "10:20"), ("proposals", "10:20")]
+
+
+async def test_start_after_first_review_does_not_catch_up(tmp_path):
+    ran = await _jobs_run(tmp_path, ny(2026, 12, 8, 12, 40), ny(2026, 12, 8, 12, 50))
+    assert ran == []
+
+
+async def test_restart_after_todays_morning_ran_does_not_repeat_it(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 10, 20))
+    app = make_app(tmp_path, clock)
+    app.store.log_event("regime", {"date": "2026-12-08", "regime": "risk_off"})
+    ran: list = []
+    record_jobs(app, ran)
+    clock.until = ny(2026, 12, 8, 10, 30)
+    await app.run()
+    assert ran == []

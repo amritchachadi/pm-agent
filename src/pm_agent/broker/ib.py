@@ -744,6 +744,12 @@ class IBBroker:
             df = await self.bars(inst.symbol, _ADV_DAYS)
             adv = float(df["volume"].mean()) if len(df) else None
             return Liquidity(adv=adv, spread_pct=spread, open_interest=None)
+        if inst.kind == "SPREAD":
+            # A combo's bid/ask adds its legs' widths, so judge the widest leg instead.
+            widths = []
+            for c in spread_leg_contracts(inst):
+                widths.append(_spread_pct(await self._leg_quote(await self._qualify(c))))
+            spread = None if any(w is None for w in widths) else max(widths)  # type: ignore[type-var]
         if inst.kind in _OPTION_KINDS:
             return Liquidity(adv=None, spread_pct=spread, open_interest=await self._open_interest(inst))
         return Liquidity(adv=None, spread_pct=spread, open_interest=None)

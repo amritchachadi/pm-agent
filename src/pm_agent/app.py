@@ -698,11 +698,22 @@ class App:
     # -- loop --------------------------------------------------------------------------
 
     def _plan_day(self, now: datetime) -> None:
-        """Today's jobs still ahead of ``now`` (earlier ones are not back-run)."""
+        """Today's jobs still ahead of ``now``. Earlier ones are not back-run, except a
+        missed morning meeting before the first review: it runs now, and so do missed
+        proposals (they need its regime), so an IB outage does not cost the day's ideas."""
         self._day = now.astimezone(NY).date()
         jobs = todays_jobs(self._day, self.settings.schedule)
         self._queue = [(t, n) for t, n in jobs if t >= now]
         past = [n for t, n in jobs if t < now]
+        first_review = next((t for t, n in jobs if n == "review"), None)
+        ran_today = any(ev.get("date") == self._day.isoformat()
+                        for ev in self.store.list_events("regime"))
+        if ("morning" in past and not ran_today and first_review is not None
+                and now < first_review):
+            catch_up = [n for n in ("morning", "proposals") if n in past]
+            self._queue[:0] = [(now, n) for n in catch_up]
+            past = [n for n in past if n not in catch_up]
+            log.info("%s: catching up missed %s", self._day, catch_up)
         if past:
             log.info("%s: not running past jobs %s", self._day, past)
 
