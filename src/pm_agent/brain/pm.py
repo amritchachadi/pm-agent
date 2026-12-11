@@ -119,13 +119,15 @@ async def risk_officer(
     pf: Portfolio,
     regime: RegimeView,
     context: dict | None = None,
+    *,
+    mode: str = "live",
 ) -> RiskVerdict | None:
     """``context`` may carry earnings dates, bid/ask, spread %, ATR, option open
     interest; the risk officer checks event risk and liquidity against it."""
     return await llm.parse(
         system=prompts.RISK_OFFICER_SYSTEM,
         user=_user({"memo": memo, "book": pf, "regime": regime,
-                    "context": context or {}}),
+                    "context": context or {}, "mode": mode}),
         schema=RiskVerdict,
         effort="high",
     )

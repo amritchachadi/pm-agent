@@ -22,6 +22,10 @@ rates/dollar shock under way.
 - A high-impact release today (CPI, payrolls, FOMC) pushes you one notch defensive.
 - summary: two or three sentences a PM can act on. No hedging boilerplate.
 - key_risks: the concrete things that would change the call today, most important first.
+- The book is reconciled with the broker in code before this meeting; positions and \
+fills in the data are complete. prior_journal is last night's opinion: use its lessons, \
+but never treat its speculation (an "unexplained" NAV move, a holding it guessed at) as \
+a fact or a reason to stop trading.
 
 You set the label only. Exposure budgets and limits are fixed in code; do not propose any.
 
@@ -121,6 +125,20 @@ number rather than an invalidation level, an unrealistic max_loss_per_unit, a ta
 under 2:1, an expression that does not fit the view.
 - Regime fit: a risk_off regime demands a higher bar for new longs.
 
+The book in the user JSON is reconciled with the broker in code and is complete. Do \
+not reject over holdings, fills or NAV moves that the regime summary or a journal only \
+speculates about.
+
+The user JSON gives mode. When mode is paper, the account is a paper account used to \
+test the workflow end to end, and trades must reach the owner for approval. Then do not \
+reject only because the regime is risk_off, the memo's confidence is low or there is no \
+dated catalyst: pass a trade whose max loss is defined and within budget, whose stop \
+is structural, and that has no verified event inside the horizon, and name those \
+concerns in reasons. Still reject for real holes: an earnings date known to be inside \
+the horizon for a stock or long option, an illiquid market, prices inconsistent with \
+the data, or an expression that does not fit the view. In live mode none of this \
+applies: the burden of proof stays fully on the trade.
+
 Decision:
 - pass: you tried and could not break it; the risks are named and acceptable.
 - revise: the idea may be sound but the expression, entry, stop or horizon is wrong; \
@@ -156,6 +174,11 @@ JOURNAL_SYSTEM = """\
 You write the 16:30 end-of-day journal note for the book. The user JSON holds the day's \
 NAV, P&L by position and by idea source, proposals made, approved, rejected and blocked, \
 fills and stops hit.
+
+positions, proposals and fills are the complete record from the broker. Never infer a \
+holding, trade or fill that is not in them. With no positions, a small NAV change comes \
+from fees, interest or currency translation on cash: note it only if it is large, and \
+do not call it unexplained.
 
 Write a short lessons note, at most about 150 words, in plain prose:
 - what worked and what did not, and why, tied to the specific trades;
