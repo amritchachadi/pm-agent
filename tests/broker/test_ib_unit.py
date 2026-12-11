@@ -1087,3 +1087,18 @@ async def test_option_strikes_lists_one_expiry_from_contract_details():
     c = ib.details_req
     assert (c.secType, c.symbol, c.lastTradeDateOrContractMonth, c.right, c.exchange) == \
         ("OPT", "AAPL", "20270115", "C", "SMART")
+
+
+async def test_spread_liquidity_is_the_widest_leg_not_the_combo(monkeypatch):
+    """Legs 8.0/8.4 (4.9%) and 2.9/3.1 (6.7%): each liquid. Their combo 4.9/5.5 is
+    11.5% wide only because the two legs' widths add; the limit must see 6.7%."""
+    ib = SpreadQuoteStub({255.0: (8.0, 8.4), 275.0: (2.9, 3.1)})
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+
+    async def oi(inst):
+        return 500
+
+    monkeypatch.setattr(broker, "_open_interest", oi)
+    liq = await broker.liquidity(ACN_SPREAD)
+    assert liq.spread_pct == pytest.approx(0.2 / 3.0 * 100)
+    assert liq.open_interest == 500

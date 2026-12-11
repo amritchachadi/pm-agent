@@ -892,3 +892,14 @@ async def test_start_after_missed_proposals_catches_both_up(tmp_path):
 async def test_start_after_first_review_does_not_catch_up(tmp_path):
     ran = await _jobs_run(tmp_path, ny(2026, 12, 8, 12, 40), ny(2026, 12, 8, 12, 50))
     assert ran == []
+
+
+async def test_restart_after_todays_morning_ran_does_not_repeat_it(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 10, 20))
+    app = make_app(tmp_path, clock)
+    app.store.log_event("regime", {"date": "2026-12-08", "regime": "risk_off"})
+    ran: list = []
+    record_jobs(app, ran)
+    clock.until = ny(2026, 12, 8, 10, 30)
+    await app.run()
+    assert ran == []

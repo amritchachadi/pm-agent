@@ -706,7 +706,10 @@ class App:
         self._queue = [(t, n) for t, n in jobs if t >= now]
         past = [n for t, n in jobs if t < now]
         first_review = next((t for t, n in jobs if n == "review"), None)
-        if "morning" in past and first_review is not None and now < first_review:
+        ran_today = any(ev.get("date") == self._day.isoformat()
+                        for ev in self.store.list_events("regime"))
+        if ("morning" in past and not ran_today and first_review is not None
+                and now < first_review):
             catch_up = [n for n in ("morning", "proposals") if n in past]
             self._queue[:0] = [(now, n) for n in catch_up]
             past = [n for n in past if n not in catch_up]
