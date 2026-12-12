@@ -2,7 +2,7 @@
 no network, no gateway."""
 
 import math
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -1102,3 +1102,64 @@ async def test_spread_liquidity_is_the_widest_leg_not_the_combo(monkeypatch):
     liq = await broker.liquidity(ACN_SPREAD)
     assert liq.spread_pct == pytest.approx(0.2 / 3.0 * 100)
     assert liq.open_interest == 500
+
+
+# --- FX dark (weekend): fall back to the last good rate ---------------------------------
+
+class FxStubIB:
+    """accountValues + Forex tickers only; ``mid`` None = FX closed (no quote)."""
+
+    def __init__(self, values, mid=None):
+        self.values, self.mid = values, mid
+        self.disconnectedEvent = _Ev()
+        self.execDetailsEvent = _Ev()
+        self.orderStatusEvent = _Ev()
+
+    def accountValues(self, account):
+        return self.values
+
+    async def reqTickersAsync(self, *contracts):
+        return [SimpleNamespace(midpoint=lambda: self.mid if self.mid is not None
+                                else float("nan"))]
+
+
+EUR_NAV = [av("NetLiquidation", "4600", "EUR"), av("ExchangeRate", "1.00", "EUR")]
+
+
+async def test_usd_rates_falls_back_to_last_good_rate_with_warning(caplog):
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b = IBBroker(Mandate(mode="dry_run"), ib=ib)
+    assert (await b._usd_rates())["EUR"] == pytest.approx(1.087)
+    ib.mid = None  # weekend: no quote, no ExchangeRate for USD
+    with caplog.at_level("WARNING"):
+        rates = await b._usd_rates()
+    assert rates["EUR"] == pytest.approx(1.087)
+    assert await b.nav_usd() == pytest.approx(4600 * 1.087)
+    assert any("stale" in r.message.lower() for r in caplog.records)
+
+
+async def test_usd_rates_raises_when_never_had_a_rate():
+    b = IBBroker(Mandate(mode="dry_run"), ib=FxStubIB(EUR_NAV))
+    with pytest.raises(ValueError, match="EUR->USD"):
+        await b._usd_rates()
+
+
+async def test_usd_rates_stale_rate_expires():
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b = IBBroker(Mandate(mode="dry_run"), ib=ib)
+    await b._usd_rates()
+    b._fx_ts = datetime.now(UTC) - timedelta(days=6)
+    ib.mid = None
+    with pytest.raises(ValueError, match="EUR->USD"):
+        await b._usd_rates()
+
+
+async def test_usd_rates_uses_persisted_rate_after_restart():
+    saved = []
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b1 = IBBroker(Mandate(mode="dry_run"), ib=ib, fx_save=lambda r, t: saved.append((r, t)))
+    await b1._usd_rates()
+    assert saved and saved[-1][0] == pytest.approx(1.087)
+    ib2 = FxStubIB(EUR_NAV)  # fresh process, FX dark
+    b2 = IBBroker(Mandate(mode="dry_run"), ib=ib2, fx_load=lambda: saved[-1])
+    assert (await b2._usd_rates())["EUR"] == pytest.approx(1.087)

@@ -903,3 +903,33 @@ async def test_restart_after_todays_morning_ran_does_not_repeat_it(tmp_path):
     clock.until = ny(2026, 12, 8, 10, 30)
     await app.run()
     assert ran == []
+
+
+async def test_value_error_in_position_report_does_not_drop_ib(tmp_path):
+    """FX dark: positions() raises ValueError (no rate). That is not a connection
+    problem: reconcile must finish and keep the IB link instead of disconnect/reconnect."""
+    class NoRate(FlakyBroker):
+        disconnects = 0
+
+        async def positions(self):
+            raise ValueError("no EUR->USD rate")
+
+        async def disconnect(self):
+            self.disconnects += 1
+            await super().disconnect()
+
+    clock = FakeClock(ny(2026, 12, 12, 11, 0))
+    fb = NoRate()
+    app = make_app(tmp_path, clock, fb)
+    clock.app, clock.until = app, clock.t + timedelta(minutes=5)  # bound a retry loop
+    await app.start()
+    assert fb.connects == 1 and fb.disconnects == 0
+    assert fb.is_connected() and app._connected
+
+
+async def test_fx_rate_persists_in_store(tmp_path):
+    app = make_app(tmp_path, FakeClock(ny(2026, 12, 12, 11, 0)))
+    assert app._load_fx() is None
+    ts = datetime(2026, 12, 11, 21, 0, tzinfo=UTC)
+    app._save_fx(1.0875, ts)
+    assert app._load_fx() == (1.0875, ts)

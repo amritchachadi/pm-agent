@@ -45,6 +45,7 @@ current NAV so the same drawdown does not re-latch at once.
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 from collections.abc import Awaitable, Callable
@@ -77,6 +78,7 @@ LOG_FILE = "pm-agent.log"
 LOG_MAX_BYTES = 10 * 1024 * 1024
 LOG_BACKUPS = 5
 HALT = "halt"
+FX_FLAG = "fx_last_good"  # last good base->USD rate (set_flag is audited: saved sparingly)
 TICK_S = 60.0  # approvals.expire_due cadence and the longest loop sleep
 BACKOFF_START_S = 1.0
 BACKOFF_CAP_S = 60.0
@@ -126,7 +128,7 @@ def setup_logging(log_dir: Path, console: bool = False) -> Path:
 def _ib_broker(settings: Settings) -> Broker:
     from pm_agent.broker.ib import IBBroker
 
-    return IBBroker(settings.mandate)
+    return IBBroker(settings.mandate)  # fx persistence is wired in App.build
 
 
 def _telegram(secrets: Any, commands: Commands,
@@ -221,6 +223,9 @@ class App:
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self.store = Store(self._db_path)
         self.broker = self._broker_factory(self.settings)
+        attach = getattr(self.broker, "attach_fx_store", None)
+        if attach is not None:  # last good FX rate survives a weekend restart
+            attach(self._load_fx, self._save_fx)
         self.llm = self._llm_factory(self.store, self.settings)
         self.commands: Commands = {
             "status": self.cmd_status, "positions": self.cmd_positions,
@@ -517,8 +522,26 @@ class App:
                                    f"{o.instrument.symbol}) is live at IB but its proposal is "
                                    f"{p.state}; left untouched. Check it in TWS.")
 
+    def _load_fx(self) -> tuple[float, datetime] | None:
+        raw = self.store.get_flag(FX_FLAG)
+        if raw is None:
+            return None
+        d = json.loads(raw)
+        return float(d["rate"]), datetime.fromisoformat(d["ts"])
+
+    def _save_fx(self, rate: float, ts: datetime) -> None:
+        self.store.set_flag(FX_FLAG, json.dumps({"rate": rate, "ts": ts.isoformat()}))
+
     async def _report_positions(self) -> None:
-        positions = await self.broker.positions()
+        """Informational only: a failure (e.g. no FX rate, a ValueError) is logged and
+        must not fail the reconcile nor drop a healthy IB connection."""
+        try:
+            positions = await self.broker.positions()
+        except (ConnectionError, TimeoutError, asyncio.TimeoutError):
+            raise  # a real link problem: the reconcile fails and reconnects
+        except Exception:
+            log.exception("reconcile: could not read positions; skipping the position check")
+            return
         seen: set[Instrument] = set()
         for p in self.store.list_proposals():
             inst = p.instrument

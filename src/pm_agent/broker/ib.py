@@ -27,7 +27,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 import pandas as pd
@@ -77,6 +77,10 @@ from pm_agent.models import Instrument, OptionLeg, Position, Proposal, Quote
 from pm_agent.risk.limits import Liquidity
 
 log = logging.getLogger(__name__)
+
+# FX is dark Fri ~22:00 to Sun ~22:00 UTC; a last-good rate this old is still usable
+# (logged as stale). Older than this, fail loudly rather than size on a dead number.
+FX_STALE_MAX_AGE = timedelta(days=5)
 
 _STOP_KINDS = {"STK", "FUT"}
 _EXIT_KINDS = {"exit", "trim", "expiry_close"}
@@ -470,8 +474,17 @@ class IBBroker:
     """``Broker`` over ib_async. One instance per process; pass ``ib`` only in tests."""
 
     def __init__(self, mandate: Mandate, ib: IB | None = None,
-                 cancel_timeout_s: float = STOP_CANCEL_TIMEOUT_S) -> None:
+                 cancel_timeout_s: float = STOP_CANCEL_TIMEOUT_S,
+                 fx_load: Callable[[], tuple[float, datetime] | None] | None = None,
+                 fx_save: Callable[[float, datetime], None] | None = None) -> None:
         self._m = mandate
+        # Last good base->USD rate (USD per 1 base), for when FX is closed. ``fx_load`` /
+        # ``fx_save`` persist it across restarts (a weekend restart has no live rate).
+        self._fx_save: Callable[[float, datetime], None] | None = None
+        self._fx_rate: float | None = None
+        self._fx_ts: datetime | None = None
+        self._fx_saved: tuple[float, datetime] | None = None
+        self.attach_fx_store(fx_load, fx_save)
         self._cancel_timeout_s = cancel_timeout_s
         self._locks: dict[str, asyncio.Lock] = {}
         self._ib = ib if ib is not None else IB()
@@ -484,6 +497,21 @@ class IBBroker:
         self._ib.execDetailsEvent += self._on_exec
         self._ib.orderStatusEvent += self._on_status
         self._ib.disconnectedEvent += self._on_disconnected
+
+    def attach_fx_store(self, load: Callable[[], tuple[float, datetime] | None] | None,
+                        save: Callable[[float, datetime], None] | None) -> None:
+        """Persist the last good base->USD rate (see ``_usd_rates``)."""
+        self._fx_save = save
+        if load is None:
+            return
+        try:
+            loaded = load()
+        except Exception:
+            log.exception("could not load the saved FX rate")
+            return
+        if loaded is not None and self._fx_rate is None:
+            self._fx_rate, self._fx_ts = loaded
+            self._fx_saved = loaded
 
     # connection ----------------------------------------------------------------------
 
@@ -592,15 +620,58 @@ class IBBroker:
     # account -------------------------------------------------------------------------
 
     async def _usd_rates(self) -> dict[str, float]:
+        """USD per unit of each currency. Live (ExchangeRate tag, else the Forex quote)
+        when possible, remembering the base->USD rate; with FX closed, the last good rate
+        (at most FX_STALE_MAX_AGE old) with a warning; else ValueError."""
         values = self._ib.accountValues(self._account)
+        _, base = _nav_value(values)
         try:
-            return usd_per_unit(values)
+            rates = usd_per_unit(values)
         except ValueError:
-            _, base = _nav_value(values)
-            (t,) = await asyncio.wait_for(
-                self._ib.reqTickersAsync(Forex(f"{base}USD")), _REQ_TIMEOUT_S
-            )
-            return usd_per_unit(values, base_usd=_num(t.midpoint()))
+            rates = None
+        if rates is None:
+            mid = None
+            try:
+                (t,) = await asyncio.wait_for(
+                    self._ib.reqTickersAsync(Forex(f"{base}USD")), _REQ_TIMEOUT_S
+                )
+                mid = _num(t.midpoint())
+            except Exception as e:
+                log.warning("no %sUSD quote (%s: %s)", base, type(e).__name__, e)
+            if mid is not None and _price(mid) is not None:
+                rates = usd_per_unit(values, base_usd=mid)
+        if rates is not None:
+            self._remember_fx(rates[base])
+            return rates
+        stale = self._stale_fx(base)
+        if stale is None:
+            raise ValueError(f"no {base}->USD rate (no ExchangeRate for USD and no FX quote, "
+                             "and no recent saved rate)")
+        return usd_per_unit(values, base_usd=stale)
+
+    def _remember_fx(self, rate: float) -> None:
+        now = datetime.now(UTC)
+        self._fx_rate, self._fx_ts = rate, now
+        saved = self._fx_saved
+        due = (saved is None or now - saved[1] >= timedelta(hours=1)
+               or abs(rate / saved[0] - 1) >= 1e-3)
+        if self._fx_save is not None and due:  # the store audits each save
+            self._fx_saved = (rate, now)
+            try:
+                self._fx_save(rate, now)
+            except Exception:
+                log.exception("could not save the FX rate")
+
+    def _stale_fx(self, base: str) -> float | None:
+        if self._fx_rate is None or self._fx_ts is None:
+            return None
+        age = datetime.now(UTC) - self._fx_ts
+        if age > FX_STALE_MAX_AGE:
+            log.error("saved %s->USD rate is %s old; too stale to use", base, age)
+            return None
+        log.warning("FX closed: using STALE %s->USD rate %.5f from %s (%s old)",
+                    base, self._fx_rate, self._fx_ts.isoformat(timespec="minutes"), age)
+        return self._fx_rate
 
     async def nav_usd(self) -> float:
         values = self._ib.accountValues(self._account)
