@@ -432,7 +432,10 @@ class PMCycle:
             last = float(df["close"].iloc[-1]) if df is not None and len(df) else None
             ctx = {"today": today.isoformat(), "regime": view, "source": source,
                    "last_close": last, "atr20": atr,
-                   "earnings_date": backdrop.earnings.get(sym), "held_symbols": held,
+                   "earnings_date": backdrop.earnings.get(sym),
+                   "earnings_calendar_through": (backdrop.earnings_through.isoformat()
+                                                 if backdrop.earnings_through else None),
+                   "held_symbols": held,
                    "unfilled_entries": unfilled,
                    "risk_budget_usd": risk_budget, "max_position_usd": max_position,
                    "technicals": snapshot(df, spx=spx,
@@ -577,7 +580,10 @@ class PMCycle:
         if spread is None and bid is not None and ask is not None and mid:
             spread = (ask - bid) / mid * 100
         earnings = self.backdrop.earnings.get(c.instrument.symbol) if self.backdrop else None
-        return {"earnings_date": earnings, "bid": bid, "ask": ask,
+        through = self.backdrop.earnings_through if self.backdrop else None
+        return {"earnings_date": earnings,
+                "earnings_calendar_through": through.isoformat() if through else None,
+                "bid": bid, "ask": ask,
                 "spread_pct": _finite(spread), "atr": c.atr,
                 "open_interest": liq.open_interest}
 

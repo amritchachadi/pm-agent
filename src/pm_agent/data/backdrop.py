@@ -39,6 +39,8 @@ class Backdrop(BaseModel):
     breadth_above_ma50_pct: float | None
     econ_events: list[str]
     earnings: dict[str, date]
+    # Last session the earnings calendar answered for; None = unknown or calendar down.
+    earnings_through: date | None = None
 
 
 def _last_close(df: pd.DataFrame | None) -> float | None:
@@ -127,4 +129,5 @@ async def build_backdrop(
 
     return Backdrop(vix=vix, us2y=None, us10y=us10y, dxy=dxy, spx_close=spx_close,
                     spx_ma50=spx_ma50, spx_ma200=spx_ma200, breadth_above_ma50_pct=breadth,
-                    econ_events=events, earnings=earn)
+                    econ_events=events, earnings=earn,
+                    earnings_through=getattr(earn, "through", None))

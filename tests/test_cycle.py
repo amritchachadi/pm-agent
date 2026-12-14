@@ -845,3 +845,24 @@ async def test_risk_officer_is_told_the_account_mode(tmp_path):
     await e.cycle.proposals()
     (ro,) = e.llm.of(RiskVerdict)
     assert ro["mode"] == e.cycle._settings.mandate.mode
+
+
+async def test_risk_context_says_how_far_the_earnings_calendar_reaches(tmp_path):
+    from pm_agent.data.calendars import EarningsDates
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=REJECT)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+
+    async def earnings(universe, today):
+        return EarningsDates({}, through=date(2026, 12, 22))
+
+    e.cycle._earnings_fn = earnings
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (ro,) = e.llm.of(RiskVerdict)
+    assert ro["context"]["earnings_calendar_through"] == "2026-12-22"
+
+
+def test_risk_officer_prompt_explains_the_calendar_horizon():
+    from pm_agent.brain.prompts import RISK_OFFICER_SYSTEM
+    assert "earnings_calendar_through" in RISK_OFFICER_SYSTEM

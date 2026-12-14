@@ -86,3 +86,20 @@ async def test_earnings_fn_receives_today():
 
     await build_backdrop(_broker(), ["A"], TODAY, econ_fn=_no_econ, earnings_fn=earn)
     assert got == [TODAY]
+
+
+async def test_backdrop_keeps_how_far_earnings_were_checked():
+    from pm_agent.data.calendars import EarningsDates
+    ed = EarningsDates({"AAA": date(2026, 12, 10)}, through=date(2026, 12, 22))
+
+    async def earn(universe, today):
+        return ed
+
+    bd = await build_backdrop(_broker(), ["AAA"], TODAY, econ_fn=_no_econ, earnings_fn=earn)
+    assert bd.earnings_through == date(2026, 12, 22)
+
+
+async def test_backdrop_earnings_through_unknown_for_a_plain_dict():
+    bd = await build_backdrop(_broker(), ["AAA"], TODAY, econ_fn=_no_econ,
+                              earnings_fn=_no_earn)
+    assert bd.earnings_through is None

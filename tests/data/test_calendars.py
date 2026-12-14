@@ -108,3 +108,31 @@ async def test_earnings_one_failed_day_does_not_lose_the_others():
 def test_nasdaq_client_timeout_outlasts_nasdaqs_response_time():
     from pm_agent.data import calendars
     assert calendars.NASDAQ_TIMEOUT_S >= 20  # measured 8-10 s per request, 2026-12-14
+
+
+async def test_earnings_result_says_how_far_the_calendar_was_checked():
+    out = await earnings_dates(["AAPL"], today=TODAY,
+                               fetch=lambda d: _rows(d, {}))
+    assert out.through == date(2026, 12, 22)  # the last of the 10 sessions after today
+
+
+async def test_earnings_through_is_none_when_every_day_failed():
+    async def fetch(d):
+        raise TimeoutError("x")
+
+    out = await earnings_dates(["AAPL"], today=TODAY, fetch=fetch)
+    assert out == {} and out.through is None
+
+
+async def test_earnings_through_stops_at_the_last_day_that_answered():
+    async def fetch(d):
+        if d > date(2026, 12, 12):
+            raise TimeoutError("x")
+        return {"data": {"rows": []}}
+
+    out = await earnings_dates(["AAPL"], today=TODAY, fetch=fetch)
+    assert out.through == date(2026, 12, 11)  # Friday: the last session that answered
+
+
+async def _rows(d, rows):
+    return {"data": {"rows": rows.get(d, [])}}
