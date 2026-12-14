@@ -1163,3 +1163,46 @@ async def test_usd_rates_uses_persisted_rate_after_restart():
     ib2 = FxStubIB(EUR_NAV)  # fresh process, FX dark
     b2 = IBBroker(Mandate(mode="dry_run"), ib=ib2, fx_load=lambda: saved[-1])
     assert (await b2._usd_rates())["EUR"] == pytest.approx(1.087)
+
+
+class SlowStockStub(OrderStub):
+    """The stock's ticker is empty the first ``empty_first`` times it is asked, as
+    delayed data is right after the open, then has a market."""
+
+    def __init__(self, empty_first):
+        super().__init__()
+        self.empty_first = empty_first
+        self.asks = 0
+
+    async def qualifyContractsAsync(self, c):
+        c.conId = c.conId or 1
+        return [c]
+
+    async def reqTickersAsync(self, c):
+        self.asks += 1
+        if self.asks <= self.empty_first:
+            return [Ticker(contract=c)]
+        return [Ticker(contract=c, bid=100.0, ask=100.2, time=NOW)]
+
+
+_STK = Instrument(kind="STK", symbol="PLTR")
+
+
+async def test_stock_quote_is_retried_until_the_delayed_market_arrives(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowStockStub(empty_first=2)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(_STK)
+    assert q.mid == pytest.approx(100.1) and ib.asks == 3
+
+
+async def test_stock_quote_retries_are_bounded(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowStockStub(empty_first=99)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(_STK)
+    assert q.mid is None and ib.asks == ibmod._LEG_QUOTE_TRIES

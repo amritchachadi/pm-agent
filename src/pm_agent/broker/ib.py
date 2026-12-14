@@ -741,9 +741,11 @@ class IBBroker:
         if inst.kind == "SPREAD" and self._delayed():
             return await self._spread_from_legs(inst)
         c = await self._contract(inst)
+        if inst.kind != "SPREAD":
+            return await self._leg_quote(c)
         (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(c), _REQ_TIMEOUT_S)
         q = ticker_to_quote(t)
-        if inst.kind == "SPREAD" and q.mid is None:
+        if q.mid is None:
             return await self._spread_from_legs(inst)
         return q
 
@@ -758,8 +760,9 @@ class IBBroker:
         return spread_quote_from_legs(legs)
 
     async def _leg_quote(self, c: Contract) -> Quote:
-        """A leg's quote, asked again (``_LEG_QUOTE_TRIES`` times, ``_LEG_RETRY_S`` apart)
-        while its bid or ask is missing; the last answer if none is complete."""
+        """A quote, asked again (``_LEG_QUOTE_TRIES`` times, ``_LEG_RETRY_S`` apart)
+        while its bid or ask is missing; the last answer if none is complete. Delayed
+        data often answers empty right after the open, so single contracts retry too."""
         for i in range(_LEG_QUOTE_TRIES):
             if i:
                 await asyncio.sleep(_LEG_RETRY_S)
