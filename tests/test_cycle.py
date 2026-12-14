@@ -866,3 +866,44 @@ async def test_risk_context_says_how_far_the_earnings_calendar_reaches(tmp_path)
 def test_risk_officer_prompt_explains_the_calendar_horizon():
     from pm_agent.brain.prompts import RISK_OFFICER_SYSTEM
     assert "earnings_calendar_through" in RISK_OFFICER_SYSTEM
+
+
+# ---------- a market that ran a little past the memo's entry ----------
+# The memo's entry is a daily-bar level (the last close); the delayed quote is the open.
+# Tolerance is 0.5%, but a normal gap is a fraction of the ATR (about 2.3 on these bars),
+# so a small run-up re-anchors the entry to the market when the trade still pays 2:1.
+
+async def _run_one(tmp_path, **memo_kw):
+    llm = FakeLLM(regime=RISK_ON,
+                  thesis=thesis_by_idea(lambda s: stock_memo(s, **memo_kw)), risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    return e
+
+
+async def test_stock_small_run_above_entry_reanchors_to_market(tmp_path):
+    # mid 100 is 1.0% over the 99 entry (> 0.5% tolerance) but under half an ATR;
+    # stop 94 / target 115 still pays 15 for 6 at the market (2.5:1).
+    e = await _run_one(tmp_path, entry=99.0, stop=94.0, target=115.0)
+    (p,) = e.submitted()
+    assert p.limit_price == pytest.approx(100.0)
+    assert p.memo.entry == pytest.approx(100.0)
+    assert p.stop_price == pytest.approx(94.0) and p.memo.target == pytest.approx(115.0)
+    assert p.max_loss_usd == pytest.approx(p.qty * 6.0)  # sized on the real risk per share
+
+
+async def test_stock_run_above_entry_dropped_when_reward_risk_falls_below_two(tmp_path):
+    # Same 1.0% gap, but the target is close: 8 for 6 at the market is 1.3:1.
+    e = await _run_one(tmp_path, entry=99.0, stop=94.0, target=108.0)
+    assert e.submitted() == []
+    (d,) = [d for d in e.dropped() if d["stage"] == "quote"]
+    assert "reward" in d["reason"] and "1.3" in d["reason"]
+    assert e.llm.of(RiskVerdict) == []
+
+
+async def test_stock_run_above_entry_beyond_half_an_atr_still_dropped(tmp_path):
+    # 2% over the entry is almost a whole ATR: the idea has left without us.
+    e = await _run_one(tmp_path, entry=98.0, stop=93.0, target=120.0)
+    assert e.submitted() == []
+    assert any("entry far from market" in d["reason"] for d in e.dropped())

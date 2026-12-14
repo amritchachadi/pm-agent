@@ -546,8 +546,22 @@ class PMCycle:
                 memo = memo.model_copy(update={"entry": px})
                 limit = px
             elif (mid - memo.entry) / mid * 100 > tol:
-                return "quote", (f"entry far from market: {memo.entry:g} vs mid {mid:.2f} "
-                                 f"(> {tol:g}%)")
+                far = (f"entry far from market: {memo.entry:g} vs mid {mid:.2f} "
+                       f"(> {tol:g}%)")
+                # The entry is last night's close and the quote is the open: a gap of a
+                # fraction of the ATR is ordinary. Buy at the market if the trade still pays.
+                reach = s.limits.max_chase_atr_frac * (c.atr or 0.0)
+                if reach <= 0 or mid - memo.entry > reach or memo.stop is None:
+                    return "quote", far
+                risk, reward = mid - memo.stop, memo.target - mid
+                if reward / risk < s.limits.min_reward_risk:
+                    return "quote", (f"{far}; reward:risk at the market is "
+                                     f"{max(reward, 0) / risk:.1f}:1, under "
+                                     f"{s.limits.min_reward_risk:g}:1 (stop {memo.stop:g}, "
+                                     f"target {memo.target:g})")
+                px = round(mid, 2)
+                memo = memo.model_copy(update={"entry": px})
+                limit = px
         size = size_trade(memo, inst, pf.nav_usd, s.limits)
         if size.qty < 1:
             return "sizing", size.reason or "quantity is zero"

@@ -32,6 +32,11 @@ class Limits(BaseModel):
     )
     max_proposals_per_cycle: int = 3
     price_tolerance_stock_pct: float = 0.5
+    # A stock may be bought above the memo's entry (a daily-bar level, last night's
+    # close) by up to this fraction of its ATR, re-anchored to the market, provided the
+    # trade still pays at least min_reward_risk to 1 from there.
+    max_chase_atr_frac: float = 0.5
+    min_reward_risk: float = 2.0
     price_tolerance_option_pct: float = 5.0
 
 
