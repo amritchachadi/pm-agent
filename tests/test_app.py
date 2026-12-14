@@ -4,6 +4,7 @@ Fakes only: FakeBroker, a recording notifier, a fake clock whose ``sleep`` advan
 Never connects to IBKR or Telegram, never reads ``.env``.
 """
 
+import shutil
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,8 +112,13 @@ def make_app(tmp_path, clock: FakeClock, broker: FakeBroker | None = None) -> Ap
         holder["n"] = FakeNotifier(secrets, commands, portfolio_fn)
         return holder["n"]
 
+    # Job mechanics are timed against a 09:45 proposals job; the live schedule.yaml moves.
+    cfg = tmp_path / "cfg"
+    shutil.copytree(CFG, cfg)
+    (cfg / "schedule.yaml").write_text(
+        (CFG / "schedule.yaml").read_text().replace('proposals: "10:15"', 'proposals: "09:45"'))
     app = App(
-        CFG,
+        cfg,
         db_path=tmp_path / "pm.sqlite",
         log_dir=tmp_path / "logs",
         secrets=lambda: SimpleNamespace(telegram_chat_id=42, telegram_bot_token=None),
