@@ -67,3 +67,44 @@ async def test_earnings_session_lookup_works_years_ahead():
     out = await earnings_dates(["AAPL"], today=date(2031, 6, 2), fetch=fetch)
     assert out == {"AAPL": date(2031, 6, 2)}
     assert len(seen) == 11
+
+
+async def test_earnings_fetches_sessions_concurrently():
+    """Nasdaq answers in 8-10 s: eleven requests one after another take minutes."""
+    import asyncio
+    import time
+
+    async def slow(d):
+        await asyncio.sleep(0.3)
+        return {"data": {"rows": [{"symbol": "AAPL"}]}}
+
+    t0 = time.monotonic()
+    out = await earnings_dates(["AAPL"], today=TODAY, fetch=slow)
+    assert time.monotonic() - t0 < 1.5
+    assert out == {"AAPL": TODAY}
+
+
+async def test_earnings_concurrent_still_keeps_the_earliest_date():
+    import asyncio
+
+    async def fetch(d):
+        # The earliest day answers last: order of arrival must not decide the date.
+        await asyncio.sleep(0.2 if d == TODAY else 0.0)
+        return {"data": {"rows": [{"symbol": "AAPL"}]}}
+
+    assert await earnings_dates(["AAPL"], today=TODAY, fetch=fetch) == {"AAPL": TODAY}
+
+
+async def test_earnings_one_failed_day_does_not_lose_the_others():
+    async def fetch(d):
+        if d == TODAY:
+            raise TimeoutError()
+        return {"data": {"rows": [{"symbol": "AAPL"}]}}
+
+    out = await earnings_dates(["AAPL"], today=TODAY, fetch=fetch)
+    assert "AAPL" in out and out["AAPL"] > TODAY
+
+
+def test_nasdaq_client_timeout_outlasts_nasdaqs_response_time():
+    from pm_agent.data import calendars
+    assert calendars.NASDAQ_TIMEOUT_S >= 20  # measured 8-10 s per request, 2026-12-14

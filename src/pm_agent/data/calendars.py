@@ -6,6 +6,7 @@
 * ``econ_events``: the hand-maintained ``config/econ_calendar.yaml`` (owner maintains it).
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
@@ -28,12 +29,15 @@ _HEADERS = {
 DEFAULT_CFG = Path(__file__).resolve().parents[3] / "config"
 ECON_LOOKAHEAD_DAYS = 2
 EARNINGS_SESSIONS = 10
+# Nasdaq answers in 8-10 s (measured 2026-12-14); a 5 s timeout lost every date.
+NASDAQ_TIMEOUT_S = 30.0
+EARNINGS_CONCURRENCY = 6
 
 EarningsFetch = Callable[[date], Awaitable[dict]]
 
 
 async def _nasdaq_fetch(d: date) -> dict:
-    async with httpx.AsyncClient(timeout=5.0, headers=_HEADERS) as c:
+    async with httpx.AsyncClient(timeout=NASDAQ_TIMEOUT_S, headers=_HEADERS) as c:
         r = await c.get(NASDAQ_URL, params={"date": d.isoformat()})
         r.raise_for_status()
         return r.json()
@@ -62,16 +66,23 @@ async def earnings_dates(symbols: list[str], today: date | None = None,
     except Exception as e:  # noqa: BLE001
         log.warning("earnings calendar: session lookup failed: %r", e)
         return {}
-    for d in days:
+    gate = asyncio.Semaphore(EARNINGS_CONCURRENCY)
+
+    async def one(d: date) -> list:
         try:
-            payload = await fetch(d)
-            rows = ((payload or {}).get("data") or {}).get("rows") or []
-            for row in rows:
-                sym = str(row.get("symbol", "")).upper()
-                if sym in wanted and sym not in out:
-                    out[sym] = d
+            async with gate:
+                payload = await fetch(d)
+            return ((payload or {}).get("data") or {}).get("rows") or []
         except Exception as e:  # noqa: BLE001
             log.warning("earnings calendar failed for %s: %r", d, e)
+            return []
+
+    # gather keeps the order of ``days``, so the earliest date still wins.
+    for d, rows in zip(days, await asyncio.gather(*(one(d) for d in days))):
+        for row in rows:
+            sym = str(row.get("symbol", "")).upper()
+            if sym in wanted and sym not in out:
+                out[sym] = d
     return out
 
 
