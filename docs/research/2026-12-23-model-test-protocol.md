@@ -36,10 +36,22 @@ two weeks before that date; the effect is negligible.
 
 - Context is the last 512 daily returns less the S&P 500 return, a stand-in for the
   returns over the risk-free rate it was trained on. Score: the sum over 20 steps of the
-  mean of 20 sampled paths. Seed 0.
+  mean of 20 sampled paths. Seed: the row number of the forecast date.
 - Entry at the next session's open, held 20 sessions. Costs 10 bp per unit traded.
 - **Pass**: IC and net excess return of the top 5 both above 6-month momentum, with the
   IC interval above zero.
 - It was trained to forecast one day ahead with daily rebalancing. A 20-day use is ours.
+
+## Changes made while running, before any score was seen
+
+- FinText's seed is set per date instead of once, and stocks are run ten at a time. The
+  first attempt used more memory than this Mac has.
+- BK was dropped: Yahoo returned no prices for it. 100 stocks remain.
+
+## Change made after seeing TTM's volatility score
+
+- Intervals resampled blocks of 40 rows, meant as 40 sessions, but forecasts are weekly, so
+  blocks were 200 sessions long. Fixed to 8 rows. TTM fails either way: the difference to
+  HAR is -0.046 with interval [-0.091, 0.011] before and [-0.096, 0.025] after.
 
 No other settings will be tried to improve a result.

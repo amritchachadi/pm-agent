@@ -134,6 +134,15 @@ def qlike(realized, forecast):
     return r - np.log(r) - 1
 
 
+def block_rows(dates: pd.DatetimeIndex, sessions: pd.DatetimeIndex, h: int) -> int:
+    """Rows of ``dates`` that span ``2 * h`` sessions: the resampling block. Forecasts made
+    weekly need five times fewer rows than daily ones."""
+    if len(dates) < 2:
+        return 1
+    gap = float(np.median(np.diff(sessions.get_indexer(dates))))
+    return max(1, round(2 * h / gap))
+
+
 def _block_ci(x: np.ndarray, block: int, n: int = 2000) -> tuple[float, float]:
     """95% interval of the mean, resampling circular blocks of consecutive dates."""
     rng = np.random.default_rng(0)
@@ -161,7 +170,7 @@ def score_vol(closes: pd.DataFrame, forecasts: Mapping[str, pd.DataFrame], h: in
     for k, v in f.items():
         err = ((v - rv) * 100).where(ok).stack().dropna()
         d = (loss[k] - loss[baseline]).mean(axis=1).dropna()
-        lo, hi = _block_ci(d.to_numpy(), 2 * h)
+        lo, hi = _block_ci(d.to_numpy(), block_rows(d.index, closes.index, h))
         rows[k] = {"n": len(err), "dates": len(d), "qlike": loss[k].stack().dropna().mean(),
                    "mae_pts": err.abs().mean(), "bias_pts": err.mean(),
                    "diff": d.mean(), "diff_lo": lo, "diff_hi": hi}
@@ -291,7 +300,7 @@ def main(argv: list[str]) -> int:
     models = common(models | {"momentum_126d": prices / prices.shift(126) - 1})
     for name, m in models.items():
         ic, t = rank_ic(m, fwd), top_k(m, fwd, args.top, h, args.cost_bps)
-        lo, hi = _block_ci(ic.to_numpy(), 2 * h)
+        lo, hi = _block_ci(ic.to_numpy(), block_rows(ic.index, prices.index, h))
         print(f"{name}: IC {ic.mean():.4f} [{lo:.4f}, {hi:.4f}] on {len(ic)} dates; top "
               f"{args.top} net {t['net'].mean():.4%}, excess {t['excess'].mean():.4%} per "
               f"{h} sessions, {len(t)} periods")

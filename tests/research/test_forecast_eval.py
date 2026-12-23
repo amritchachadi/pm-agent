@@ -170,3 +170,11 @@ def test_log_har_lifts_har_to_the_mean_of_the_variance():
     assert ((fixed > plain) | ~ok).all().all()  # mean of a lognormal exceeds its median
     s = fe.score_vol(c, {"har": plain, "log_har": fixed}, 20, baseline="har")
     assert s.loc["log_har", "n"] == s.loc["har", "n"]
+
+
+def test_interval_blocks_span_sessions_not_rows():
+    sessions = pd.bdate_range("2025-01-01", periods=500)
+    assert fe.block_rows(sessions[::1], sessions, 20) == 40
+    assert fe.block_rows(sessions[::5], sessions, 20) == 8
+    assert fe.block_rows(sessions[::100], sessions, 20) == 1
+    assert fe.block_rows(sessions[:1], sessions, 20) == 1
