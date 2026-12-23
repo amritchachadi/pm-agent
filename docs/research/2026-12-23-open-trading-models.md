@@ -3,6 +3,28 @@
 Checked 2026-12-23 against each project's own repo, model card or paper. Results marked
 "their claim" were not reproduced.
 
+## What we learnt
+
+1. **No open model tested earned a place in the agent.** FinText failed at ranking stocks,
+   IBM TTM failed on volatility. Chronos-3 mini passed the committed volatility test, but
+   its lead over a better simple regression is within noise.
+2. **The agent's own volatility input is the weak spot.** The trailing 20-day figure was
+   the worst forecast tested. A regression on 5-day, 22-day and 1-year volatility had 35%
+   lower loss (QLIKE). The 1-year term was added after seeing results, so confirm it on new
+   data.
+3. **The baseline decides the verdict.** Chronos-3 looked like a clear win until the
+   regression was given the same long history. Try to break a pass before trusting it.
+4. **Plain 6-month momentum is unproven here too.** Its link to later returns was not above
+   zero on these 100 stocks since 2024. The agent's full screen was not tested.
+5. **New does not mean usable.** Several 2026 releases are non-commercial, need CUDA, or
+   were trained on data too recent to test fairly. Independent studies are mostly negative.
+6. **This universe is small.** With 100 large caps and about three years of clean data, a
+   correlation with returns below about 0.04 cannot be told from luck, so testing more
+   ranking models now would probably settle nothing.
+
+Still open: whether any forecast beats implied volatility on single stocks. No history of
+it was available, so the agent would have to start recording it.
+
 ## What the evidence says
 
 Ranked by independent evidence, not by release date or by the authors' own benchmark.
