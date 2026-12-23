@@ -26,7 +26,7 @@ def test_realized_vol_uses_only_the_h_returns_after_the_origin():
     assert rv.iloc[3:].isna().all()  # window not complete
 
 
-@pytest.mark.parametrize("name", ["trailing", "ewma", "har"])
+@pytest.mark.parametrize("name", ["trailing", "ewma", "har", "log_har"])
 def test_baselines_do_not_change_when_the_future_changes(name):
     c = _closes()
     cut = 200
@@ -161,3 +161,12 @@ def test_command_line_scores_a_model_and_refuses_one_inside_its_cutoff(cmd, tmp_
     assert "m" in capsys.readouterr().out
     with pytest.raises(ValueError, match="cutoff"):
         fe.main([*argv, "2026-01-15"])
+
+
+def test_log_har_lifts_har_to_the_mean_of_the_variance():
+    c = _closes()
+    plain, fixed = fe.har(c, 20), fe.log_har(c, 20)
+    ok = plain.notna()
+    assert ((fixed > plain) | ~ok).all().all()  # mean of a lognormal exceeds its median
+    s = fe.score_vol(c, {"har": plain, "log_har": fixed}, 20, baseline="har")
+    assert s.loc["log_har", "n"] == s.loc["har", "n"]

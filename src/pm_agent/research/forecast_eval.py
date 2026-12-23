@@ -95,9 +95,10 @@ def ewma(closes: pd.DataFrame, h: int) -> pd.DataFrame:
     return np.sqrt(_sq(closes).ewm(alpha=0.06, min_periods=20).mean() * YEAR)
 
 
-def har(closes: pd.DataFrame, h: int) -> pd.DataFrame:
+def har(closes: pd.DataFrame, h: int, corrected: bool = False) -> pd.DataFrame:
     """Log volatility regressed on its 5- and 22-day values, pooled over symbols and refit
-    each date on targets already complete by that date."""
+    each date on targets already complete by that date. ``corrected`` returns the square
+    root of the expected variance of the fitted lognormal instead of the median."""
     sq = _sq(closes)
 
     def log_vol(x: pd.DataFrame) -> pd.DataFrame:
@@ -113,11 +114,18 @@ def har(closes: pd.DataFrame, h: int) -> pd.DataFrame:
             continue
         design = np.column_stack([np.ones(ok.sum()), a[ok], b[ok]])
         beta, *_ = np.linalg.lstsq(design, c[ok], rcond=None)
-        out[t] = np.exp(beta[0] + beta[1] * x5[t] + beta[2] * x22[t]) * np.sqrt(YEAR)
+        lift = (c[ok] - design @ beta).var() if corrected else 0.0
+        out[t] = np.exp(beta[0] + beta[1] * x5[t] + beta[2] * x22[t] + lift) * np.sqrt(YEAR)
     return pd.DataFrame(out, index=closes.index, columns=closes.columns)
 
 
-BASELINES = {"trailing": trailing, "ewma": ewma, "har": har}
+def log_har(closes: pd.DataFrame, h: int) -> pd.DataFrame:
+    """``har`` with the lognormal correction: the harder baseline, since QLIKE rewards
+    forecasting the mean variance."""
+    return har(closes, h, corrected=True)
+
+
+BASELINES = {"trailing": trailing, "ewma": ewma, "har": har, "log_har": log_har}
 
 
 def qlike(realized, forecast):
