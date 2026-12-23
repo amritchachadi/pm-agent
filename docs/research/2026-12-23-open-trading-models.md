@@ -31,8 +31,8 @@ No independent test of Chronos-3, KiT, TimesFM 3 or Timestral on stocks was foun
 
 | Model | Released | Licence | Weights | Training ends | Runs here? | Verdict |
 |---|---|---|---|---|---|---|
-| [FinText Chronos-small US 2023](https://huggingface.co/FinText/Chronos_Small_2023_US) | Nov 2025 | Apache-2.0 | 185 MB | **2023**, US stock returns 1990 to 2023 | Yes, slowly | **Tested**. Only model found that is trained on US stocks, dated and permissive |
-| [Kronos-small](https://github.com/shiyu-coder/Kronos) | Jun 2025 | MIT | 115 MB with tokenizer | **June 2024** | Should | Next in line for ranking |
+| [FinText Chronos-small US 2023](https://huggingface.co/FinText/Chronos_Small_2023_US) | Nov 2025 | Apache-2.0 | 185 MB | **2023**, US stock returns 1990 to 2023 | Yes, slowly | **Tested, failed**. Only model found that is trained on US stocks, dated and permissive |
+| [Kronos-small](https://github.com/shiyu-coder/Kronos) | Jun 2025 | MIT | 115 MB with tokenizer | **June 2024** | Should | Not tested; low priority after the FinText result |
 | [KiT-L](https://github.com/Luciferbobo/KiT) | Oct 2026 | Code AGPL-3.0, weights unstated | 1.1 GB | 2025-12-31 or 2026-04-10 | README asks for CUDA | Newest; see cautions |
 | [EXAONE Forecast for Finance](https://huggingface.co/LG-AI-Research/EXAONE-Forecast-for-Finance-1.0) | Sep 2026 | Weights **non-commercial** | 809 MB | Synthetic only | Small jobs | Ruled out by licence |
 | [FinCast](https://huggingface.co/vincent05r/FinCast) | Aug 2025 | Apache-2.0 | 4.0 GB | Not on the card | Too big | Out |
@@ -44,8 +44,8 @@ No independent test of Chronos-3, KiT, TimesFM 3 or Timestral on stocks was foun
 
 | Model | Released | Licence | Weights | Training ends | Runs here? | Verdict |
 |---|---|---|---|---|---|---|
-| [TTM r2.1](https://huggingface.co/ibm-granite/granite-timeseries-ttm-r2) (IBM) | Jan 2025 | Apache-2.0 | 3.4 MB | Unpublished; weights dated 2025-01-31 | Yes, seconds | **Tested**. Best independent evidence on volatility |
-| [Chronos-3 mini](https://huggingface.co/amazon/chronos-3-mini) (Amazon) | Nov 2026 | Apache-2.0 | 93 MB | **2025-01-15** | Yes | **Tested** |
+| [TTM r2.1](https://huggingface.co/ibm-granite/granite-timeseries-ttm-r2) (IBM) | Jan 2025 | Apache-2.0 | 3.4 MB | Unpublished; weights dated 2025-01-31 | Yes, seconds | **Tested, failed**. Best independent evidence on volatility |
+| [Chronos-3 mini](https://huggingface.co/amazon/chronos-3-mini) (Amazon) | Nov 2026 | Apache-2.0 | 93 MB | **2025-01-15** | Yes | **Tested, passed**, but no proven edge over a better regression |
 | [TTM r3](https://huggingface.co/ibm-granite/granite-timeseries-ttm-r3) (IBM) | May 2026 | Apache-2.0 | 5.7 MB | Not on the card | Yes | Newer, but untested on volatility and little clean data |
 | [t0-gamma](https://huggingface.co/theforecastingcompany/t0-gamma) | Oct 2026 | Apache-2.0 | 1.0 GB | Not found | Built for Apple chips too | Strong general scores, no finance evidence |
 | [TiRex-2](https://huggingface.co/NX-AI/TiRex-2) | Jun 2026 | Apache-2.0 | 330 MB | Not found | Yes | TiRex 1.1 led FinVerse on point forecasts; v2 has a short clean window |
@@ -123,7 +123,22 @@ than the 250 the agent fetches now.
 
 ### Ranking, FinText Chronos-small US 2023
 
-Running at the time of writing.
+145 weekly dates from January 2024; 37 non-overlapping 20-session periods for returns.
+
+| Ranking | IC, 95% interval | Top 5 net of 10 bp, per 20 sessions | Excess over the average stock |
+|---|---|---|---|
+| FinText | 0.008 [-0.030, 0.045] | 1.51% | 0.23% |
+| 6-month momentum | -0.019 [-0.075, 0.031] | 2.21% | 0.93% |
+
+- **FinText fails.** Its IC interval includes zero and its top 5 earned less than
+  momentum's. At 5 and 20 bp the order is the same. In extra checks, momentum's top 5 led
+  from three of four starting weeks, and FinText's IC at one day ahead, the horizon it was
+  trained for, was also indistinguishable from zero (0.013 [-0.009, 0.035]). In 2026 its
+  IC was negative.
+- **Momentum is not proven either.** Its IC is not above zero, and its excess return
+  interval runs from -1.9% to +3.8%. This tests plain 6-month return, not the full screen
+  with its trend filters and pullbacks.
+- The test cannot detect an IC much below 0.04, so a small real edge could be missed.
 
 ## Shortlist
 
@@ -131,7 +146,10 @@ Running at the time of writing.
 |---|---|---|---|
 | 1 | log-HAR with a 1-year term (not a foundation model) | Replace trailing volatility as the risk-range input | Best value; confirm on new data, since it was added after seeing results |
 | 2 | Chronos-3 mini | Same job | Passed, but no proven edge over 1. Keep as a challenger |
-| 3 | Kronos-small (not downloaded) | Rank screen hits | Only worth testing if ranking still looks promising; ask first |
+
+No ranking model makes the list. Kronos-small and KiT were not tested. With 100 large caps
+and this little clean data, a test would probably be inconclusive for them too, so I would
+not spend time on them now.
 
 Before wiring anything in: record the agent's own implied volatility each day, so the bar
 that matters most, implied volatility on single stocks, can be tested.
