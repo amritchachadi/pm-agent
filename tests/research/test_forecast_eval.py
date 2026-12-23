@@ -26,13 +26,13 @@ def test_realized_vol_uses_only_the_h_returns_after_the_origin():
     assert rv.iloc[3:].isna().all()  # window not complete
 
 
-@pytest.mark.parametrize("name", ["trailing", "ewma", "har", "log_har"])
+@pytest.mark.parametrize("name", ["trailing", "ewma", "har", "log_har", "log_har_year"])
 def test_baselines_do_not_change_when_the_future_changes(name):
-    c = _closes()
-    cut = 200
+    c = _closes(600)
+    cut = 400
     other = c.copy()
     other.iloc[cut + 1:] *= np.linspace(1, 5, len(c) - cut - 1)[:, None]
-    f = fe.BASELINES[name]
+    f = (fe.BASELINES | fe.EXTRA_BASELINES)[name]
     pd.testing.assert_frame_equal(f(c, 20).iloc[:cut + 1], f(other, 20).iloc[:cut + 1])
     assert f(c, 20).iloc[cut].notna().all()
 
@@ -178,3 +178,9 @@ def test_interval_blocks_span_sessions_not_rows():
     assert fe.block_rows(sessions[::5], sessions, 20) == 8
     assert fe.block_rows(sessions[::100], sessions, 20) == 1
     assert fe.block_rows(sessions[:1], sessions, 20) == 1
+
+
+def test_log_har_year_uses_a_year_of_history():
+    c = _closes(600)
+    f = fe.log_har_year(c, 20)
+    assert f.iloc[:250].isna().all().all() and f.iloc[400:].notna().all().all()

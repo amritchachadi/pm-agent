@@ -95,27 +95,29 @@ def ewma(closes: pd.DataFrame, h: int) -> pd.DataFrame:
     return np.sqrt(_sq(closes).ewm(alpha=0.06, min_periods=20).mean() * YEAR)
 
 
-def har(closes: pd.DataFrame, h: int, corrected: bool = False) -> pd.DataFrame:
-    """Log volatility regressed on its 5- and 22-day values, pooled over symbols and refit
-    each date on targets already complete by that date. ``corrected`` returns the square
+def har(closes: pd.DataFrame, h: int, corrected: bool = False,
+        lags: tuple[int, ...] = (5, 22)) -> pd.DataFrame:
+    """Log volatility regressed on its 5- and 22-day values (``lags``), pooled over symbols
+    and refit each date on targets already complete by that date. ``corrected`` returns the square
     root of the expected variance of the fitted lognormal instead of the median."""
     sq = _sq(closes)
 
     def log_vol(x: pd.DataFrame) -> pd.DataFrame:
         return np.log(x.where(x > 0)) / 2
 
-    x5, x22 = (log_vol(sq.rolling(n).mean()).to_numpy() for n in (5, 22))
+    xs = np.stack([log_vol(sq.rolling(n).mean()).to_numpy() for n in lags])
     y = log_vol(sq.rolling(h).mean().shift(-h)).to_numpy()
-    out = np.full(x5.shape, np.nan)
+    out = np.full(y.shape, np.nan)
     for t in range(len(closes)):
-        a, b, c = (m[:max(0, t - h + 1)].ravel() for m in (x5, x22, y))
-        ok = np.isfinite(a) & np.isfinite(b) & np.isfinite(c)
+        past = max(0, t - h + 1)
+        a, c = xs[:, :past].reshape(len(lags), -1), y[:past].ravel()
+        ok = np.isfinite(a).all(axis=0) & np.isfinite(c)
         if ok.sum() < _MIN_FIT:
             continue
-        design = np.column_stack([np.ones(ok.sum()), a[ok], b[ok]])
+        design = np.column_stack([np.ones(ok.sum()), a[:, ok].T])
         beta, *_ = np.linalg.lstsq(design, c[ok], rcond=None)
         lift = (c[ok] - design @ beta).var() if corrected else 0.0
-        out[t] = np.exp(beta[0] + beta[1] * x5[t] + beta[2] * x22[t] + lift) * np.sqrt(YEAR)
+        out[t] = np.exp(beta[0] + beta[1:] @ xs[:, t] + lift) * np.sqrt(YEAR)
     return pd.DataFrame(out, index=closes.index, columns=closes.columns)
 
 
@@ -125,7 +127,14 @@ def log_har(closes: pd.DataFrame, h: int) -> pd.DataFrame:
     return har(closes, h, corrected=True)
 
 
+def log_har_year(closes: pd.DataFrame, h: int) -> pd.DataFrame:
+    """``log_har`` plus a 250-day term, which carries each symbol's own long-run level."""
+    return har(closes, h, corrected=True, lags=(5, 22, 250))
+
+
 BASELINES = {"trailing": trailing, "ewma": ewma, "har": har, "log_har": log_har}
+# Needs a year of history more than the others, so it is not scored by default.
+EXTRA_BASELINES = {"log_har_year": log_har_year}
 
 
 def qlike(realized, forecast):
