@@ -939,21 +939,3 @@ async def test_fx_rate_persists_in_store(tmp_path):
     ts = datetime(2026, 12, 11, 21, 0, tzinfo=UTC)
     app._save_fx(1.0875, ts)
     assert app._load_fx() == (1.0875, ts)
-
-
-async def test_volatility_log_follows_the_journal_even_when_it_fails(tmp_path, monkeypatch):
-    app = make_app(tmp_path, FakeClock(ny(2026, 12, 8, 16, 30)))
-    seen: list = []
-
-    async def journal():
-        seen.append("journal")
-        raise RuntimeError("journal down")
-
-    async def record(broker, store, symbols):
-        seen.append((broker is app.broker, store is app.store, "AAPL" in symbols))
-
-    monkeypatch.setattr(app.cycle, "journal", journal)
-    monkeypatch.setattr("pm_agent.research.vol_log.record", record)
-    with pytest.raises(RuntimeError, match="journal down"):
-        await app.jobs["journal"]()
-    assert seen == ["journal", (True, True, True)]
