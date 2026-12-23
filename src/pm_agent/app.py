@@ -65,8 +65,10 @@ from pm_agent.broker.base import (
 )
 from pm_agent.config import Settings, load_settings
 from pm_agent.cycle import PMCycle
+from pm_agent.data.universe import load_universe
 from pm_agent.execution.executor import Executor
 from pm_agent.models import Instrument, Portfolio
+from pm_agent.research import vol_log
 from pm_agent.risk.limits import load_us_etfs, trading_halted
 from pm_agent.scheduler import NY, market_open, todays_jobs
 from pm_agent.store import Store
@@ -709,7 +711,11 @@ class App:
             await self.executor.verify_stops()
 
     async def _job_journal(self) -> None:
-        await self.cycle.journal()
+        try:
+            await self.cycle.journal()
+        finally:  # log only, never raises: see research/vol_log.py
+            await vol_log.record(self.broker, self.store, load_universe(
+                self.cfg_dir, self.settings.mandate.allow_us_etfs))
 
     async def _guard(self, name: str, fn: Callable[[], Awaitable[None]]) -> None:
         try:

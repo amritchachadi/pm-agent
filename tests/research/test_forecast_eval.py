@@ -184,3 +184,12 @@ def test_log_har_year_uses_a_year_of_history():
     c = _closes(600)
     f = fe.log_har_year(c, 20)
     assert f.iloc[:250].isna().all().all() and f.iloc[400:].notna().all().all()
+
+
+def test_har_last_only_matches_the_full_run():
+    rng = np.random.default_rng(3)
+    c = pd.DataFrame(100 * np.exp(rng.normal(0, 0.01, (120, 3)).cumsum(axis=0)),
+                     index=pd.bdate_range("2025-01-01", periods=120), columns=list("ABC"))
+    full, last = fe.har(c, 5, corrected=True), fe.har(c, 5, corrected=True, last_only=True)
+    pd.testing.assert_series_equal(last.iloc[-1], full.iloc[-1])
+    assert last.iloc[:-1].isna().all().all()

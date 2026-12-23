@@ -1,4 +1,5 @@
-"""Offline scoring of model forecasts against simple baselines. Not used by the agent.
+"""Offline scoring of model forecasts against simple baselines. The agent uses
+only its volatility formulas, to record them (``vol_log``).
 
 A model runs elsewhere (its own environment) and writes a CSV ``date,symbol,value``: the
 forecast made after the close of ``date``. ``value`` is annualised volatility over the
@@ -96,10 +97,11 @@ def ewma(closes: pd.DataFrame, h: int) -> pd.DataFrame:
 
 
 def har(closes: pd.DataFrame, h: int, corrected: bool = False,
-        lags: tuple[int, ...] = (5, 22)) -> pd.DataFrame:
+        lags: tuple[int, ...] = (5, 22), last_only: bool = False) -> pd.DataFrame:
     """Log volatility regressed on its 5- and 22-day values (``lags``), pooled over symbols
     and refit each date on targets already complete by that date. ``corrected`` returns the square
-    root of the expected variance of the fitted lognormal instead of the median."""
+    root of the expected variance of the fitted lognormal instead of the median.
+    ``last_only`` forecasts the last date alone; the other rows stay empty."""
     sq = _sq(closes)
 
     def log_vol(x: pd.DataFrame) -> pd.DataFrame:
@@ -108,7 +110,7 @@ def har(closes: pd.DataFrame, h: int, corrected: bool = False,
     xs = np.stack([log_vol(sq.rolling(n).mean()).to_numpy() for n in lags])
     y = log_vol(sq.rolling(h).mean().shift(-h)).to_numpy()
     out = np.full(y.shape, np.nan)
-    for t in range(len(closes)):
+    for t in range(len(closes) - 1 if last_only else 0, len(closes)):
         past = max(0, t - h + 1)
         a, c = xs[:, :past].reshape(len(lags), -1), y[:past].ravel()
         ok = np.isfinite(a).all(axis=0) & np.isfinite(c)
