@@ -497,6 +497,8 @@ class IBBroker:
         self._ib.execDetailsEvent += self._on_exec
         self._ib.orderStatusEvent += self._on_status
         self._ib.disconnectedEvent += self._on_disconnected
+        self._link_lost = False
+        self._ib.errorEvent += self._on_error
 
     def attach_fx_store(self, load: Callable[[], tuple[float, datetime] | None] | None,
                         save: Callable[[float, datetime], None] | None) -> None:
@@ -529,6 +531,7 @@ class IBBroker:
             self._ib.disconnect()
             raise
         self._account = accounts[0]
+        self._link_lost = False
         # 1 = live data, 3 = delayed (dry_run, or paper on free delayed quotes).
         delayed = self._delayed()
         self._ib.reqMarketDataType(3 if delayed else 1)
@@ -541,6 +544,28 @@ class IBBroker:
 
     def is_connected(self) -> bool:
         return bool(self._ib.isConnected())
+
+    def link_lost(self) -> bool:
+        return self._link_lost
+
+    async def link_ok(self) -> bool:
+        """The gateway keeps its API socket open after losing IB's servers, and requests
+        then time out: ask for something only a live link answers."""
+        if not self.is_connected():
+            return False
+        try:
+            await asyncio.wait_for(self._ib.reqAllOpenOrdersAsync(), _REQ_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - no answer, whatever the reason
+            log.warning("IB link check failed (%s: %s)", type(e).__name__, e)
+            return False
+        self._link_lost = False
+        return True
+
+    def _on_error(self, req_id: int, code: int, msg: str, contract: Any = None) -> None:
+        if code == 1100:  # gateway lost IB's servers
+            self._link_lost = True
+        elif code in (1101, 1102):  # restored
+            self._link_lost = False
 
     def on_disconnect(self, cb: DisconnectCallback) -> None:
         self._disc_cbs.append(cb)
@@ -944,9 +969,10 @@ class IBBroker:
     async def place_entry(self, p: Proposal) -> list[int]:
         self._guard_mode("place_entry")
         async with self._lock(p.order_ref):
-            orders = build_entry_orders(p, self._ib.client.getReqId)
-            self._refuse_duplicate(orders[0].orderRef)
+            self._refuse_duplicate(role_order_ref(p.order_ref, "entry"))
             c = await self._contract(p.instrument)
+            # No await between numbering and sending: see place_exit.
+            orders = build_entry_orders(p, self._ib.client.getReqId)
             for o in orders:
                 self._ib.placeOrder(c, o)
         log.info("placed entry %s: %s", p.order_ref, [o.orderId for o in orders])
@@ -984,7 +1010,7 @@ class IBBroker:
             try:
                 exit_o, stop_o = build_protected_exit(
                     p, stops[0].order_ref, stops[0].price,  # type: ignore[arg-type]
-                    math.copysign(covered, held), self._ib.client.getReqId,
+                    math.copysign(covered, held), lambda: 0,  # numbered when sent
                 )
             except ValueError as e:
                 raise ExitAborted(str(e)) from e
@@ -992,7 +1018,10 @@ class IBBroker:
             for t in trades:
                 self._ib.cancelOrder(t.order)
             await self._await_cancels(trades)
+            # IB rejects an order id lower than one already sent (Error 103), so number
+            # each order as it goes out, not before the cancel wait.
             try:
+                stop_o.orderId = self._ib.client.getReqId()
                 self._ib.placeOrder(c, stop_o)
             except Exception as e:
                 raise ExitAborted(
@@ -1000,6 +1029,7 @@ class IBBroker:
                     f"{p.instrument.symbol} is UNPROTECTED: re-arm with place_stop"
                 ) from e
             try:
+                exit_o.orderId = self._ib.client.getReqId()
                 self._ib.placeOrder(c, exit_o)
             except Exception as e:
                 raise ExitAborted(
@@ -1027,9 +1057,9 @@ class IBBroker:
             room = stop_room(cap, await self._agent_stops(instrument), instrument, side)
             if qty > room:
                 raise ValueError(f"stop qty {qty} exceeds uncovered agent qty {max(room, 0):g}")
+            c = await self._contract(instrument)
             order = build_stop_order(entry_order_ref, side, qty, stop_price,
                                      self._ib.client.getReqId, role)
-            c = await self._contract(instrument)
             self._ib.placeOrder(c, order)
         log.info("placed stop %s (%s): %s", entry_order_ref, role, order.orderId)
         return order.orderId

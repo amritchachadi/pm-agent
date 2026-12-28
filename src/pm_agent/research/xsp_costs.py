@@ -120,7 +120,7 @@ async def measure(ib: Any, now: datetime) -> dict:
     d = by_strike[pair[0]]
     return {"measured_at": now.isoformat(), "spot": spot, "expiry": expiry.isoformat(),
             "days": (expiry - today).days, "long": pair[0], "short": pair[1],
-            "trading_class": d.contract.tradingClass, "min_tick": d.minTick,
+            "trading_class": d.contract.tradingClass, "min_tick": float(d.minTick),
             "last_trade": f"{d.realExpirationDate} {d.lastTradeTime}".strip(),
             "open_interest": None if None in oi else min(oi), **costs}  # type: ignore[type-var]
 

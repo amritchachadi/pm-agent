@@ -786,17 +786,17 @@ async def test_proposals_skipped_as_late_still_sweeps(tmp_path):
     app.cycle.proposals = proposals  # type: ignore[method-assign]
 
     async def outage():
-        fb.fail_connects = 41  # ~36 min of backoff: back after 10:16, proposals > 30 min late
+        fb.fail_connects = 185  # ~3 h of backoff: back after the 12:30 review was due
         await fb.emit_disconnect()
 
     clock.at(ny(2026, 12, 8, 9, 40), outage)
-    clock.until = ny(2026, 12, 8, 10, 40)
+    clock.until = ny(2026, 12, 8, 13, 0)
     await app.run()
     assert ran == [] and "Proposals skipped" in app.fake_notes.joined()
     # at startup (09:30, market open), after the reconnect's reconcile, and in place of
-    # the skipped job
-    late = [t for _, t in sweeps if t > ny(2026, 12, 8, 10, 15)]
-    assert len(sweeps) == 3 and len(late) == 2
+    # the skipped job; then the late review's own sweep
+    late = [t for _, t in sweeps if t > ny(2026, 12, 8, 12, 30)]
+    assert len(sweeps) == 4 and len(late) == 3
 
 
 async def test_review_job_runs_expiry_sweep(tmp_path):
@@ -939,3 +939,116 @@ async def test_fx_rate_persists_in_store(tmp_path):
     ts = datetime(2026, 12, 11, 21, 0, tzinfo=UTC)
     app._save_fx(1.0875, ts)
     assert app._load_fx() == (1.0875, ts)
+
+
+# --- dead IB link behind a live gateway socket (2026-12-15) ----------------------------------
+
+async def test_proposals_run_late_when_ib_returns_before_the_first_review(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 9, 30))
+    app = make_app(tmp_path, clock)
+    ran: list = []
+    record_jobs(app, ran)
+
+    async def outage():
+        app.fake_broker.fail_connects = 41  # ~36 min: proposals more than 30 min late
+        await app.fake_broker.emit_disconnect()
+
+    clock.at(ny(2026, 12, 8, 9, 40), outage)
+    clock.until = ny(2026, 12, 8, 10, 40)
+    await app.run()
+    assert [n for n, _ in ran] == ["morning", "proposals"]  # started after 08:30
+    assert ran[1][1] > ny(2026, 12, 8, 10, 15)
+
+
+def _link_dies(app, clock, down_at, up_at, *, warn=False):
+    """The gateway accepts connections throughout, but IB answers nothing."""
+    fb = app.fake_broker
+    real = app.reconcile
+
+    async def reconcile():
+        if fb.link_dead:
+            raise TimeoutError
+        await real()
+
+    app.reconcile = reconcile
+
+    async def down():
+        fb.link_dead, fb.link_warning = True, warn
+
+    async def up():
+        fb.link_dead = fb.link_warning = False
+
+    clock.at(down_at, down)
+    clock.at(up_at, up)
+
+
+async def test_dead_link_holds_jobs_and_runs_them_once_back(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 8, 0))
+    app = make_app(tmp_path, clock)
+    ran: list = []
+    record_jobs(app, ran)
+    _link_dies(app, clock, ny(2026, 12, 8, 8, 10), ny(2026, 12, 8, 10, 30))
+    clock.until = ny(2026, 12, 8, 10, 40)
+    await app.run()
+    assert [n for n, _ in ran] == ["morning", "proposals"]
+    assert all(t >= ny(2026, 12, 8, 10, 30) for _, t in ran)
+    texts = app.fake_notes.texts
+    assert sum("IB link is dead" in t for t in texts) == 1
+    assert sum("Reconcile after connecting failed" in t for t in texts) <= 1  # no spam
+    assert any("IB reconnected" in t for t in texts)
+
+
+async def test_job_failing_on_a_dead_link_is_rerun(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 8, 0))
+    app = make_app(tmp_path, clock)
+    fb = app.fake_broker
+    calls: list = []
+
+    async def morning():
+        calls.append(clock())
+        if len(calls) == 1:
+            fb.link_dead = True
+            raise TimeoutError
+
+    app.jobs["morning"] = morning
+
+    async def up():
+        fb.link_dead = False
+
+    clock.at(ny(2026, 12, 8, 8, 31), up)
+    clock.until = ny(2026, 12, 8, 8, 45)
+    await app.run()
+    assert len(calls) == 2
+
+
+async def test_job_failing_on_a_good_link_is_not_rerun(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 8, 0))
+    app = make_app(tmp_path, clock)
+    calls: list = []
+
+    async def morning():
+        calls.append(clock())
+        raise ValueError("bug")
+
+    app.jobs["morning"] = morning
+    clock.until = ny(2026, 12, 8, 8, 45)
+    await app.run()
+    assert len(calls) == 1
+
+
+async def test_reported_link_loss_is_acted_on_between_jobs(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 5, 0))
+    app = make_app(tmp_path, clock)
+    _link_dies(app, clock, ny(2026, 12, 8, 5, 15), ny(2026, 12, 8, 6, 0), warn=True)
+    clock.until = ny(2026, 12, 8, 5, 30)
+    await app.run()
+    assert "IB link is dead" in app.fake_notes.joined()
+
+
+async def test_short_link_blip_is_ignored(tmp_path):
+    clock = FakeClock(ny(2026, 12, 8, 5, 0))
+    app = make_app(tmp_path, clock)
+    _link_dies(app, clock, ny(2026, 12, 8, 5, 15), ny(2026, 12, 8, 5, 16), warn=True)
+    clock.until = ny(2026, 12, 8, 5, 30)
+    await app.run()
+    assert "IB link is dead" not in app.fake_notes.joined()

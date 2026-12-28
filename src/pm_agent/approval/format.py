@@ -84,6 +84,11 @@ def format_proposal(p: Proposal, pf: Portfolio | None, *,
         f"Exposure: {p.exposure_usd:,.2f} USD ({exposure_pct} of NAV)",
         f"Regime: {p.regime}",
     ]
+    if p.fallback:
+        lines.insert(1, "DAILY FALLBACK at half size: no idea passed every check today. "
+                        "Read the risk officer's view below."
+                     if p.kind == "entry" else
+                     "Daily fallback trade: its time limit is up.")
     if p.memo is not None:
         lines.append("")
         lines.append("Thesis:")

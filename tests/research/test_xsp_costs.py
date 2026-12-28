@@ -1,6 +1,8 @@
 """The XSP cost recorder: when it measures, what counts as usable, and the verdict."""
 
+import json
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -115,7 +117,7 @@ class StubIB:
     async def reqContractDetailsAsync(self, c):
         assert c.lastTradeDateOrContractMonth == "20270319"
         return [SimpleNamespace(
-            contract=SimpleNamespace(strike=k, tradingClass="XSP"), minTick=0.01,
+            contract=SimpleNamespace(strike=k, tradingClass="XSP"), minTick=Decimal("0.01"),
             realExpirationDate="20270319", lastTradeTime="16:00") for k in self.strikes]
 
     def reqMktData(self, c, *a):
@@ -137,6 +139,7 @@ async def test_measure_prices_the_rules_contract(fast):
     assert (r["expiry"], r["days"], r["long"], r["short"]) == ("2027-03-19", 93, 688.0, 691.0)
     assert (r["usable"], r["slippage"], r["open_interest"]) == (True, 0.075, 12)
     assert ib.cancelled == [688.0, 691.0]
+    assert json.loads(json.dumps(r))["min_tick"] == 0.01  # IB sends Decimals
 
 
 async def test_measure_reports_a_missing_contract(fast):

@@ -85,7 +85,8 @@ TICK_S = 60.0  # approvals.expire_due cadence and the longest loop sleep
 BACKOFF_START_S = 1.0
 BACKOFF_CAP_S = 60.0
 OUTAGE_ALERT = timedelta(minutes=5)
-LATE_PROPOSALS = timedelta(minutes=30)  # proposals missed by more than this are skipped
+LATE_PROPOSALS = timedelta(minutes=30)  # later than this, only before the first review
+LINK_GRACE = timedelta(minutes=2)  # IB's nightly resets drop the link for seconds
 DRAIN_TIMEOUT_S = 30.0
 APPROVED_WAIT_S = 60.0  # an approval waits this long for IB to be connected and reconciled
 HALT_SEND_WAIT_S = 15.0  # /halt waits this long for an entry being sent to be placed
@@ -204,6 +205,8 @@ class App:
         self._fatal: str | None = None
         self._down_since: datetime | None = None
         self._outage_alerted = False
+        self._reconcile_alerted = False  # once per outage, not once per retry
+        self._link_lost_since: datetime | None = None
         self._ready = asyncio.Event()  # connected and reconciled: approvals may execute
         self._status_ready = False
         self._status_buffer: list[OrderUpdate] = []
@@ -347,15 +350,45 @@ class App:
     async def _on_disconnect(self) -> None:
         if self._stopping or self._fatal or not self._connected:
             return
+        self._mark_down()
+        log.warning("IB disconnected; jobs paused")
+        await self._notify(f"IB gateway disconnected at "
+                           f"{self._down_since.astimezone(NY):%H:%M} NY; jobs paused, "
+                           "reconnecting. Stops at IB stay live.")
+
+    def _mark_down(self) -> None:
         self._connected = False
         self._ready.clear()
         self._status_ready = False
         self._down_since = self.clock()
         self._outage_alerted = False
-        log.warning("IB disconnected; jobs paused")
-        await self._notify(f"IB gateway disconnected at "
-                           f"{self._down_since.astimezone(NY):%H:%M} NY; jobs paused, "
-                           "reconnecting. Stops at IB stay live.")
+        self._reconcile_alerted = False
+        self._link_lost_since = None
+
+    async def _link_alive(self) -> bool:
+        """Whether IB answers. If not, drop the connection so the loop reconnects, and
+        keep the queued jobs for when it is back."""
+        if await self.broker.link_ok():
+            return True
+        if self._connected and not self._stopping and not self._fatal:
+            self._mark_down()
+            log.warning("IB link is dead behind a connected gateway; jobs paused")
+            await self._notify("IB link is dead: the gateway is running but IB does not "
+                               "answer. Jobs wait and run once it is back. If this lasts, "
+                               "check whether the gateway needs you to log in.")
+            with contextlib.suppress(Exception):
+                await self.broker.disconnect()
+        return False
+
+    async def _check_reported_loss(self) -> None:
+        """Between jobs, act on a link loss IB reported, unless it clears quickly."""
+        if not self.broker.link_lost():
+            self._link_lost_since = None
+        elif self._link_lost_since is None:
+            self._link_lost_since = self.clock()
+        elif self.clock() - self._link_lost_since >= LINK_GRACE:
+            self._link_lost_since = None
+            await self._link_alive()
 
     async def _maybe_alert_outage(self) -> None:
         now = self.clock()
@@ -393,15 +426,20 @@ class App:
                 await self.reconcile()
             except Exception as e:
                 log.exception("reconcile failed")
-                await self._notify(f"Reconcile after connecting failed "
-                                   f"({type(e).__name__}: {e}); retrying.")
+                if not self._reconcile_alerted:
+                    self._reconcile_alerted = True
+                    await self._notify(f"Reconcile after connecting failed "
+                                       f"({type(e).__name__}: {e}); retrying.")
+                await self._maybe_alert_outage()
                 with contextlib.suppress(Exception):
                     await self.broker.disconnect()
                 await self._sleep(delay)
                 delay = min(delay * 2, BACKOFF_CAP_S)
                 continue
-            if not self.broker.is_connected():  # dropped again while reconciling
+            if not await self.broker.link_ok():  # dropped again while reconciling
                 log.warning("IB link lost during reconcile; reconnecting")
+                with contextlib.suppress(Exception):
+                    await self.broker.disconnect()
                 await self._sleep(delay)
                 delay = min(delay * 2, BACKOFF_CAP_S)
                 continue
@@ -717,12 +755,15 @@ class App:
             await vol_log.record(self.broker, self.store, load_universe(
                 self.cfg_dir, self.settings.mandate.allow_us_etfs))
 
-    async def _guard(self, name: str, fn: Callable[[], Awaitable[None]]) -> None:
+    async def _guard(self, name: str, fn: Callable[[], Awaitable[None]]) -> bool:
+        """Run ``fn``; report a failure instead of raising. True if it succeeded."""
         try:
             await fn()
+            return True
         except Exception as e:
             log.exception("job %s failed", name)
             await self._notify(f"Job {name} failed: {type(e).__name__}: {e}")
+            return False
 
     # -- loop --------------------------------------------------------------------------
 
@@ -745,6 +786,12 @@ class App:
             log.info("%s: catching up missed %s", self._day, catch_up)
         if past:
             log.info("%s: not running past jobs %s", self._day, past)
+
+    def _before_first_review(self) -> bool:
+        now = self.clock()
+        jobs = todays_jobs(now.astimezone(NY).date(), self.settings.schedule)
+        first = next((t for t, n in jobs if n == "review"), None)
+        return first is not None and now < first
 
     async def _interruptible_sleep(self, seconds: float) -> None:
         with contextlib.suppress(TimeoutError):
@@ -797,18 +844,24 @@ class App:
         if now >= self._next_expire:
             await self._guard("expire_due", self.approvals.expire_due)
             self._next_expire = now + timedelta(seconds=TICK_S)
+        await self._check_reported_loss()
         while (self._queue and self._queue[0][0] <= self.clock() and self._connected
                and not self._stopping and not self._fatal):
+            if not await self._link_alive():
+                return  # the job stays queued; the next step reconnects
             t, name = self._queue.pop(0)
             late = self.clock() - t
-            if name == "proposals" and late > LATE_PROPOSALS:
+            if (name == "proposals" and late > LATE_PROPOSALS
+                    and not self._before_first_review()):
                 log.warning("proposals job skipped: %s late", late)
                 await self._notify(f"Proposals skipped: {_fmt_span(late)} late "
                                    "(IB outage); no stale entries.")
                 await self._guard("expiry_sweep", self._expiry_sweep)  # never skipped
                 continue
             log.info("job %s (due %s)", name, t.astimezone(NY).strftime("%H:%M"))
-            await self._guard(name, self.jobs[name])
+            if not await self._guard(name, self.jobs[name]) and not await self._link_alive():
+                self._queue.insert(0, (t, name))  # IB died under it: run it again
+                return
         if self._stopping:
             return
         wake = min([self._next_expire] + ([self._queue[0][0]] if self._queue else []))

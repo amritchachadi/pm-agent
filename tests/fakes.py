@@ -78,6 +78,8 @@ class FakeBroker:
         self.nav = nav
         self.mandate = mandate
         self.connected = False
+        self.link_dead = False  # gateway socket up, but its link to IB's servers is gone
+        self.link_warning = False  # IB reported the link lost (code 1100)
         self.quotes: dict[Instrument, Quote] = {}
         self.liquidities: dict[Instrument, Liquidity] = {}
         self.bar_frames: dict[str, pd.DataFrame] = {}
@@ -157,6 +159,12 @@ class FakeBroker:
 
     def is_connected(self) -> bool:
         return self.connected
+
+    def link_lost(self) -> bool:
+        return self.link_warning
+
+    async def link_ok(self) -> bool:
+        return self.connected and not self.link_dead
 
     def on_disconnect(self, cb: Callable[[], Awaitable[None]]) -> None:
         self._disc_cbs.append(cb)

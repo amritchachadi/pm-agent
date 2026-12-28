@@ -38,6 +38,10 @@ class Limits(BaseModel):
     max_chase_atr_frac: float = 0.5
     min_reward_risk: float = 2.0
     price_tolerance_option_pct: float = 5.0
+    # Paper mode only: when no idea passes on a day, send the owner the best one that had
+    # a risk review, at half size. Every hard limit still applies.
+    fallback_idea: bool = False
+    fallback_hold_days: int = 5  # NYSE sessions before a close is proposed
 
 
 class Mandate(BaseModel):

@@ -21,12 +21,13 @@ stop; the memo's stop is an underlying invalidation level used only by reviews.
 ``adjust_stop`` from a review is advisory: the owner gets a note, nothing is submitted.
 """
 
+import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import date, datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -61,6 +62,7 @@ from pm_agent.risk.limits import (
     trading_halted,
 )
 from pm_agent.risk.sizing import size_trade
+from pm_agent.scheduler import sessions_left
 from pm_agent.screens.momentum import ScreenHit, atr_simple, screen
 from pm_agent.store import Store
 
@@ -72,6 +74,13 @@ OPTION_MULTIPLIER = 100.0
 _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
 _EXIT_KINDS = {"exit", "trim", "expiry_close"}
 _OPEN_STATES = {"pending", "approved", "executing", "working"}
+# Drop stages that come from quotes or market data rather than from the idea itself.
+_RETRY_STAGES = {"quote", "data"}
+_DATA_ROUNDS = 3  # tries per idea, ``_DATA_RETRY_S`` apart
+_DATA_RETRY_S = 90.0
+_OPTION_RETRY_S = 5.0  # one more try for an option chain or implied-vol request
+_EXPRESSION_NAMES = {"long_call": "long call", "long_put": "long put",
+                     "call_debit_spread": "call spread", "put_debit_spread": "put spread"}
 NEUTRAL = RegimeView(regime="neutral",
                      summary="Regime LLM unavailable; defaulting to neutral.",
                      key_risks=["regime view unavailable"])
@@ -82,6 +91,18 @@ class Candidate(NamedTuple):
     instrument: Instrument
     source: str  # "watchlist" | "momentum" | "pullback"
     atr: float | None
+
+
+class Spare(NamedTuple):
+    """A dropped idea that had a risk review: a possible daily fallback."""
+
+    rank: int  # 0 passed the review (a limit stopped it), 1 revise, 2 reject
+    proposal: Proposal  # full size
+    liquidity: Liquidity
+    source: str
+
+
+_VERDICT_RANK = {"pass": 0, "revise": 1, "reject": 2}
 
 
 def _dedupe[T](xs: Iterable[T]) -> list[T]:
@@ -191,6 +212,7 @@ class PMCycle:
         cfg_dir: Path = DEFAULT_CFG,
         econ_fn: Callable[[date], Awaitable[list[str]]] | None = None,
         earnings_fn: Callable[[list[str], date], Awaitable[dict[str, date]]] = earnings_dates,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._settings = settings
         self._broker = broker
@@ -207,6 +229,9 @@ class PMCycle:
         self.regime: RegimeView | None = None
         self.backdrop: Backdrop | None = None
         self.candidates: list[Candidate] = []
+        self._spares: list[Spare] = []
+        self._sleep = sleep
+        self._option_errors: list[str] = []
 
     # -- helpers -----------------------------------------------------------------------
 
@@ -278,31 +303,50 @@ class PMCycle:
                                     spx=spx)
 
     async def _options(self, sym: str, close: float | None, today: date) -> dict | None:
-        """Option chain context for a thesis memo, or None (no chain, or IB failed)."""
+        """Option chain context for a thesis memo, or None (no chain, or IB failed).
+        Failures are kept in ``_option_errors`` for the morning's alert."""
         if close is None:
             return None
         try:
-            exps, _ = await self._broker.option_chain(sym)
+            exps, _ = await self._twice(lambda: self._broker.option_chain(sym))
         except Exception as e:  # noqa: BLE001 - the memo goes ahead without it
-            log.warning("option chain for %s failed: %r", sym, e)
+            self._option_error(sym, "option chain failed", e)
             return None
         by_expiry: dict[date, list[float]] = {}
-        for exp in monthly_expiries(exps, today=today):
+        monthly = monthly_expiries(exps, today=today)
+        for exp in monthly:
             try:
-                listed = await self._broker.option_strikes(sym, exp)
+                listed = await self._twice(lambda exp=exp: self._broker.option_strikes(sym, exp))
             except Exception as e:  # noqa: BLE001 - leave that expiry out
-                log.warning("option strikes for %s %s failed: %r", sym, exp, e)
+                self._option_error(sym, f"strikes for {exp} failed", e)
                 continue
             if listed:
                 by_expiry[exp] = listed
         if not by_expiry:
+            if monthly:
+                self._option_error(sym, "no strikes for any expiry")
             return None
         try:
-            iv = await self._broker.implied_vol(sym)
+            iv = await self._twice(lambda: self._broker.implied_vol(sym))
         except Exception as e:  # noqa: BLE001
-            log.warning("implied vol for %s failed: %r", sym, e)
+            self._option_error(sym, "implied volatility failed", e)
             iv = None
+        else:
+            if iv is None:
+                self._option_error(sym, "implied volatility missing")
         return option_context(by_expiry, close=close, implied_vol_pct=iv)
+
+    async def _twice[T](self, request: Callable[[], Awaitable[T]]) -> T:
+        try:
+            return await request()
+        except Exception:  # noqa: BLE001 - the second try raises
+            await self._sleep(_OPTION_RETRY_S)
+            return await request()
+
+    def _option_error(self, sym: str, what: str, exc: Exception | None = None) -> None:
+        text = f"{sym}: {what}" + (f" ({type(exc).__name__})" if exc else "")
+        log.warning("option data: %s", text)
+        self._option_errors.append(text)
 
     # -- portfolio ---------------------------------------------------------------------
 
@@ -424,6 +468,7 @@ class PMCycle:
         risk_budget = round(nav * s.limits.risk_per_trade_pct / 100, 2)
         max_position = round(nav * s.limits.max_position_pct / 100, 2)
         self.candidates = []
+        self._option_errors = []
         for idea, sym, source in ideas:
             if len(self.candidates) >= cap:
                 break
@@ -454,17 +499,23 @@ class PMCycle:
             inst, why = _instrument(memo)
             if inst is None:
                 self._drop(sym, source, "instrument", why or "no instrument")
+                if memo.expression in _EXPRESSION_NAMES:
+                    self._option_error(sym, f"option idea unusable: {why}")
                 continue
             self.candidates.append(Candidate(memo, inst, source, atr))
             self._store.log_event("candidate", {
                 "date": today, "symbol": sym, "source": source,
                 "instrument": inst.model_dump(mode="json"),
                 "memo": memo.model_dump(mode="json")})
+        if self._option_errors:
+            await self._notify(truncate("\n".join(
+                ["Option data missing this morning; those ideas may be stock only:",
+                 *(f"- {t}" for t in self._option_errors)])))
 
     # -- 09:45 proposals ---------------------------------------------------------------
 
     async def proposals(self) -> None:
-        cands, self.candidates = self.candidates, []
+        cands = self.candidates
         if self.regime is None:
             log.info("proposals: no regime (morning meeting not run since start)")
             await self._notify("No entry proposals this cycle: the morning meeting has "
@@ -477,6 +528,8 @@ class PMCycle:
             return
         limits = self._settings.limits
         pf = await self.portfolio()
+        self.candidates = []  # consumed only once IB has answered, so a rerun has them
+        self._spares = []
         halt = trading_halted(pf, limits)
         if halt:
             self._store.log_event("proposals_skipped", {"date": self._today(), "reason": halt,
@@ -485,34 +538,93 @@ class PMCycle:
             return
         submitted = 0
         drops: list[tuple[str, str, str]] = []
-        for c in cands:
-            sym = c.instrument.symbol
-            if submitted >= limits.max_proposals_per_cycle:
-                self._drop(sym, c.source, "cap", "max proposals per cycle reached")
-                continue
-            dup = self._duplicate(c.instrument)
-            if dup:
-                self._drop(sym, c.source, "duplicate", dup)
-                drops.append((sym, "duplicate", dup))
-                continue
-            try:
-                out = await self._prepare(c, pf)
-            except Exception as e:
-                log.exception("proposal for %s failed", sym)
-                out = ("error", f"{type(e).__name__}: {e}")
-            if isinstance(out, tuple):
-                self._drop(sym, c.source, *out)
-                drops.append((sym, *out))
-                continue
-            self._store.log_event("proposal_source", {"id": out.id, "symbol": sym,
-                                                      "source": c.source})
-            await self._approvals.submit(out)
-            submitted += 1
-            # Later candidates in this cycle are checked against this one too.
-            pf = pf.model_copy(update={"positions": [*pf.positions,
-                                                     _synthetic(out, out.qty)]})
-        if submitted == 0:
+        option_drops: list[str] = []
+        queue = cands
+        for attempt in range(1, _DATA_ROUNDS + 1):
+            retry: list[Candidate] = []
+            for c in queue:
+                sym = c.instrument.symbol
+                if submitted >= limits.max_proposals_per_cycle:
+                    self._drop(sym, c.source, "cap", "max proposals per cycle reached")
+                    continue
+                dup = self._duplicate(c.instrument)
+                if dup:
+                    self._drop(sym, c.source, "duplicate", dup)
+                    drops.append((sym, "duplicate", dup))
+                    continue
+                try:
+                    out = await self._prepare(c, pf)
+                except TimeoutError:
+                    out = ("data", "market data request timed out")
+                except Exception as e:
+                    log.exception("proposal for %s failed", sym)
+                    out = ("error", f"{type(e).__name__}: {e}")
+                if isinstance(out, tuple):
+                    stage, reason = out
+                    if stage in _RETRY_STAGES and attempt < _DATA_ROUNDS:
+                        log.info("candidate %s: %s; trying again (%s of %s)",
+                                 sym, reason, attempt + 1, _DATA_ROUNDS)
+                        retry.append(c)
+                        continue
+                    self._drop(sym, c.source, stage, reason)
+                    drops.append((sym, stage, reason))
+                    name = _EXPRESSION_NAMES.get(c.memo.expression)
+                    if name and stage in _RETRY_STAGES | {"error"}:
+                        option_drops.append(f"- {sym} {name} ({stage}): {reason}")
+                    continue
+                self._store.log_event("proposal_source", {"id": out.id, "symbol": sym,
+                                                          "source": c.source})
+                await self._approvals.submit(out)
+                submitted += 1
+                # Later candidates in this cycle are checked against this one too.
+                pf = pf.model_copy(update={"positions": [*pf.positions,
+                                                         _synthetic(out, out.qty)]})
+            queue = retry
+            if not queue:
+                break
+            await self._sleep(_DATA_RETRY_S)
+        if option_drops:
+            await self._notify(truncate("\n".join(
+                ["Option ideas not sent because of quote or data problems:", *option_drops])))
+        if submitted == 0 and not await self._submit_fallback(pf):
             await self._notify(_no_proposals_text(len(cands), drops))
+
+    async def _submit_fallback(self, pf: Portfolio) -> bool:
+        """Paper only: send the day's best reviewed idea at half size, its objections on
+        the card. Hard limits, quote checks and the owner's approval all still apply."""
+        s = self._settings
+        if not s.limits.fallback_idea or s.mandate.mode != "paper":
+            return False
+        if any(p.kind == "entry" and p.created_at.astimezone(NY).date() == self._today()
+               for p in self._store.list_proposals()):
+            return False
+        for spare in sorted(self._spares, key=lambda x: x.rank):  # stable: screen order
+            full, sym = spare.proposal, spare.proposal.instrument.symbol
+            qty = full.qty // 2
+            if qty < 1:
+                self._drop(sym, spare.source, "fallback", "too small to halve")
+                continue
+            share = qty / full.qty
+            p = full.model_copy(update={
+                "qty": qty, "max_loss_usd": full.max_loss_usd * share,
+                "exposure_usd": full.exposure_usd * share, "created_at": self._clock(),
+                "fallback": True})
+            try:
+                res = check_limits(p, pf, await self._broker.quote(p.instrument),
+                                   self._clock(), s.limits, s.mandate, spare.liquidity,
+                                   us_etfs=self._us_etfs)
+            except Exception as e:
+                log.exception("fallback for %s failed", sym)
+                self._drop(sym, spare.source, "fallback", f"{type(e).__name__}: {e}")
+                continue
+            if not res.ok:
+                self._drop(sym, spare.source, "fallback", "; ".join(res.reasons))
+                continue
+            self._store.log_event("proposal_source", {"id": p.id, "symbol": sym,
+                                                      "source": f"fallback:{spare.source}"})
+            await self._approvals.submit(p)
+            return True
+        return False
 
     async def _prepare(self, c: Candidate, pf: Portfolio) -> Proposal | tuple[str, str]:
         """A proposal ready to submit, or ``(stage, reason)`` for a drop."""
@@ -567,24 +679,39 @@ class PMCycle:
             return "sizing", size.reason or "quantity is zero"
 
         liquidity = await self._broker.liquidity(inst)
+        if inst.kind in _OPTION_KINDS:
+            missing = [name for name, v in (("bid/ask spread", liquidity.spread_pct),
+                                            ("open interest", liquidity.open_interest))
+                       if v is None]
+            if missing:
+                return "data", f"no {' or '.join(missing)} data"
         ctx = self._risk_context(c, quote, liquidity)
         verdict = await pm.risk_officer(self._llm, memo, pf, self.regime,  # type: ignore[arg-type]
                                         context=ctx, mode=s.mandate.mode)
         if verdict is None:
             return "risk_officer", "risk officer unavailable (LLM failed or refused)"
-        if verdict.decision != "pass":
-            return "risk_officer", (f"risk officer {verdict.decision}: "
-                                    + "; ".join(verdict.reasons))
-
         p = Proposal(created_at=self._clock(), kind="entry", instrument=inst, side="BUY",
                      qty=size.qty, limit_price=limit, stop_price=stop,
                      max_loss_usd=size.max_loss_usd, exposure_usd=size.exposure_usd,
                      memo=memo, verdict=verdict, regime=self.regime.regime)  # type: ignore[union-attr]
+        spare = Spare(_VERDICT_RANK[verdict.decision], p, liquidity, c.source)
+        if verdict.decision != "pass":
+            self._spares.append(spare)
+            return "risk_officer", (f"risk officer {verdict.decision}: "
+                                    + "; ".join(verdict.reasons))
         # Fresh quote: the risk officer's LLM call may have aged the first one.
         fresh = await self._broker.quote(inst)
+        if inst.kind in _OPTION_KINDS:
+            now_mid, tol = fresh.mid, s.limits.price_tolerance_option_pct
+            if now_mid is None:
+                return "data", "quote disappeared during the risk review"
+            if abs(now_mid - limit) > limit * tol / 100:
+                return "data", (f"price moved during the risk review: {limit:g} to "
+                                f"{now_mid:.2f} (> {tol:g}%)")
         res = check_limits(p, pf, fresh, self._clock(), s.limits, s.mandate, liquidity,
                            us_etfs=self._us_etfs)
         if not res.ok:
+            self._spares.append(spare)
             return "limits", "; ".join(res.reasons)
         return p
 
@@ -608,6 +735,7 @@ class PMCycle:
         pf = await self._portfolio(working=False)
         entries = self._agent_entries()
         backdrop = self.backdrop
+        await self._check_options(pf, entries)
         for pos in pf.positions:
             e = entries.get(pos.instrument)
             if e is None:
@@ -628,13 +756,42 @@ class PMCycle:
                 log.exception("review of %s failed", sym)
                 await self._notify(f"Review of {sym} failed: {type(exc).__name__}: {exc}")
 
+    async def _check_options(self, pf: Portfolio,
+                             entries: dict[Instrument, Proposal]) -> None:
+        """Alert on option orders still unfilled and agent options the broker lacks."""
+        filled = self._entry_filled()
+        for p in self._store.list_proposals({"working"}):
+            if (p.kind == "entry" and p.instrument.kind in _OPTION_KINDS
+                    and filled.get(p.id, 0) < p.qty):
+                await self._notify(
+                    f"Option order not filled yet: {p.instrument.symbol}, "
+                    f"{filled.get(p.id, 0):g} of {p.qty:g} at limit {p.limit_price:g}.")
+        at_broker = {pos.instrument for pos in pf.positions}
+        for inst in entries:
+            if (inst.kind in _OPTION_KINDS and inst not in at_broker
+                    and self._executor.agent_held(inst) > 0):
+                await self._notify(
+                    f"The agent's {inst.symbol} option position is not at the broker as "
+                    "recorded (a leg may be missing). Check it in TWS.")
+
     async def _review_one(self, pos: Position, held: int, e: Proposal,
                           backdrop: Backdrop) -> None:
         inst, sym = pos.instrument, pos.instrument.symbol
+        if e.fallback:
+            days = sessions_left(e.created_at.astimezone(NY).date(), self._today())
+            if days >= self._settings.limits.fallback_hold_days:
+                self._store.log_event("review", {
+                    "symbol": sym, "entry": e.id, "agent_qty": held, "action": "exit",
+                    "new_stop": None, "reason": f"fallback trade held {days} sessions"})
+                await self._propose_close(pos, held, e, "exit")
+                return
         action = await pm.review(self._llm, _scaled(pos, held), e.memo, backdrop)  # type: ignore[arg-type]
         if action is None:
             self._store.log_event("review", {"symbol": sym, "entry": e.id, "action": None,
                                              "reason": "LLM unavailable"})
+            if inst.kind in _OPTION_KINDS:
+                await self._notify(f"Option position {sym} was not reviewed: Claude is "
+                                   "unavailable.")
             return
         self._store.log_event("review", {"symbol": sym, "entry": e.id, "agent_qty": held,
                                          "action": action.action,
@@ -658,16 +815,22 @@ class PMCycle:
                                f"trims are disabled): {action.reason}")
             return
 
-        qty = held if action.action == "exit" else max(1, held // 2)
+        await self._propose_close(pos, held, e, action.action)
+
+    async def _propose_close(self, pos: Position, held: int, e: Proposal,
+                             kind: Literal["exit", "trim"]) -> None:
+        inst, sym = pos.instrument, pos.instrument.symbol
+        qty = held if kind == "exit" else max(1, held // 2)
         quote = await self._broker.quote(inst)
         if quote.mid is None:
-            await self._notify(f"PM wants to {action.action} {sym} but there is no valid "
+            await self._notify(f"PM wants to {kind} {sym} but there is no valid "
                                "quote; nothing proposed.")
             return
-        p = Proposal(created_at=self._clock(), kind=action.action, instrument=inst,
+        p = Proposal(created_at=self._clock(), kind=kind, instrument=inst,
                      side="SELL", qty=qty, limit_price=round(quote.mid, 2), stop_price=None,
                      max_loss_usd=0.0, exposure_usd=0.0, memo=e.memo, verdict=None,
-                     regime=self.regime.regime if self.regime else e.regime)
+                     regime=self.regime.regime if self.regime else e.regime,
+                     fallback=e.fallback)
         s = self._settings
         res = check_limits(p, await self._portfolio(working=False), quote, self._clock(), s.limits,
                            s.mandate, await self._broker.liquidity(inst),
@@ -675,7 +838,7 @@ class PMCycle:
         if not res.ok:
             self._store.log_event("review_blocked", {"symbol": sym, "kind": p.kind,
                                                      "reasons": res.reasons})
-            await self._notify(f"PM wants to {action.action} {sym} but the proposal is "
+            await self._notify(f"PM wants to {kind} {sym} but the proposal is "
                                "blocked:\n" + "\n".join(f"- {r}" for r in res.reasons))
             return
         await self._approvals.submit(p)

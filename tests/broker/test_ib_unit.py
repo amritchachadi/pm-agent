@@ -317,6 +317,7 @@ class StubIB:
         self.execDetailsEvent = _Ev()
         self.orderStatusEvent = _Ev()
         self.disconnectedEvent = _Ev()
+        self.errorEvent = _Ev()
 
     async def connectAsync(self, host, port, clientId, **kw):
         self.connected = True
@@ -544,8 +545,13 @@ class OrderStub(StubIB):
 
     def placeOrder(self, contract, order):
         super().placeOrder(contract, order)
+        # IB rejects a new order whose id is not above every id already sent (Error 103);
+        # it does not raise, the order just comes back cancelled.
+        known = {t.order.orderId for t in self.trades}
+        stale = order.orderId not in known and order.orderId <= max(known, default=0)
         t = Trade(contract=contract, order=order,
-                  orderStatus=OrderStatus(orderId=order.orderId, status="Submitted"))
+                  orderStatus=OrderStatus(orderId=order.orderId,
+                                          status="Cancelled" if stale else "Submitted"))
         self.trades.append(t)
         return t
 
@@ -596,6 +602,62 @@ async def test_place_exit_cancels_stop_then_sends_oca_pair():
     assert (stop_o.orderId, exit_o.orderId) == (stop_id, exit_id)
     assert stop_o.orderRef == "pm-abc:stop" and exit_o.orderRef == "pm-x1:exit"
     assert stop_o.ocaGroup == exit_o.ocaGroup == "oca-x1" and stop_o.ocaType == exit_o.ocaType == 2
+
+
+def rejected(ib):
+    """Refs of orders the stub refused for a stale order id."""
+    return [t.order.orderRef for t in ib.trades
+            if t.order.orderRef != "pm-abc:stop" and t.orderStatus.status == "Cancelled"]
+
+
+async def test_place_exit_sends_order_ids_in_increasing_order():
+    """IB Error 103 on 2026-12-24: the exit was numbered before the stop but sent after it."""
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib)
+    await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    ids_sent = [o.orderId for _, o in ib.placed]
+    assert ids_sent == sorted(ids_sent)
+    assert [t.orderStatus.status for t in ib.trades[1:]] == ["Submitted", "Submitted"]
+
+
+async def test_order_placed_during_stop_cancel_does_not_stale_the_exit_ids():
+    import asyncio
+
+    ib = OrderStub(cancel="never")
+    held(ib)
+    stop = working_stop(ib)
+    broker = IBBroker(Mandate(), ib=ib, cancel_timeout_s=1.0)
+    task = asyncio.create_task(broker.place_exit(prop(**EXIT)))
+    while not ib.cancelled:
+        await asyncio.sleep(0.01)
+    await broker.place_entry(prop(id="other", instrument=Instrument(kind="STK", symbol="MSFT")))
+    stop.orderStatus.status = "Cancelled"  # IB confirms the cancel afterwards
+    await task
+    assert rejected(ib) == []
+
+
+class SlowQualifyStub(OrderStub):
+    async def qualifyContractsAsync(self, c):
+        import asyncio
+
+        if c.symbol == "AAPL":
+            await asyncio.sleep(0.05)
+        return await super().qualifyContractsAsync(c)
+
+
+@pytest.mark.parametrize("path", ["entry", "stop"])
+async def test_slow_contract_lookup_does_not_stale_order_ids(path):
+    import asyncio
+
+    ib = SlowQualifyStub()
+    held(ib)
+    broker = IBBroker(Mandate(), ib=ib)
+    slow = (broker.place_entry(prop()) if path == "entry"
+            else broker.place_stop("pm-abc", STK, 10, 95.0))
+    fast = broker.place_entry(prop(id="other", instrument=Instrument(kind="STK", symbol="MSFT")))
+    await asyncio.gather(slow, fast)
+    assert [t.orderStatus.status for t in ib.trades] == ["Submitted"] * len(ib.trades)
 
 
 async def test_place_exit_aborts_when_cancel_not_confirmed():
@@ -1112,6 +1174,7 @@ class FxStubIB:
     def __init__(self, values, mid=None):
         self.values, self.mid = values, mid
         self.disconnectedEvent = _Ev()
+        self.errorEvent = _Ev()
         self.execDetailsEvent = _Ev()
         self.orderStatusEvent = _Ev()
 
@@ -1206,3 +1269,36 @@ async def test_stock_quote_retries_are_bounded(monkeypatch):
     broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
     q = await broker.quote(_STK)
     assert q.mid is None and ib.asks == ibmod._LEG_QUOTE_TRIES
+
+
+# --- dead link behind a live socket -----------------------------------------------------------
+
+async def test_link_ok_is_false_when_ib_does_not_answer(monkeypatch):
+    import asyncio
+
+    import pm_agent.broker.ib as mod
+
+    monkeypatch.setattr(mod, "_REQ_TIMEOUT_S", 0.01)
+    stub = OrderStub()
+    b = IBBroker(Mandate(), ib=stub)
+    b.is_connected = lambda: True
+    assert await b.link_ok()
+
+    async def silent():
+        await asyncio.sleep(5)
+
+    stub.reqAllOpenOrdersAsync = silent
+    assert not await b.link_ok()
+    b.is_connected = lambda: False
+    assert not await b.link_ok()
+
+
+def test_link_loss_codes_are_tracked():
+    b = IBBroker(Mandate(), ib=OrderStub())
+    assert not b.link_lost()
+    b._on_error(-1, 1100, "lost", None)
+    assert b.link_lost()
+    b._on_error(-1, 2104, "farm ok", None)
+    assert b.link_lost()
+    b._on_error(-1, 1102, "restored", None)
+    assert not b.link_lost()
