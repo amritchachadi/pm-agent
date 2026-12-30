@@ -65,3 +65,10 @@ def test_truncated_to_telegram_limit():
 def test_no_portfolio_or_memo():
     text = format_proposal(prop(memo=None, verdict=None), None)
     assert "n/a" in text and "25.00" in text
+
+
+def test_fallback_is_labelled():
+    assert "fallback" not in format_proposal(prop(), pf()).lower()
+    text = format_proposal(prop(fallback=True), pf())
+    assert "DAILY FALLBACK" in text and "half size" in text
+    assert "time limit" in format_proposal(prop(fallback=True, kind="exit", side="SELL"), pf())

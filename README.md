@@ -121,7 +121,7 @@ Do these once, in order. Tick each box.
 |---|---|---|
 | 08:30 | morning | Saves NAV. Reads the market (VIX, yields, S&P 500 trend and breadth, today's economic dates, earnings dates). Claude picks the regime: `risk_on`, `neutral` or `risk_off`. That sets today's exposure budget (100% / 60% / 30% of NAV). Prepares candidate ideas. Checks the drawdown halt. Sends the daily **Heartbeat** message. |
 | 09:45 | proposals | Sizes each idea, runs the risk officer and the hard limits, and sends you at most 3 proposals. Skipped if trading is halted. Then the **expiry sweep** runs: agent options within 5 trading days of expiry get a close proposal; within 1 trading day they are closed automatically. The sweep also runs at every review and after every start-up or reconnect during market hours, so it never depends on this job. |
-| 12:30 and 15:00 | review | Reviews the agent's own positions. May propose a full **exit** (needs your approval). Trims and stop changes come only as advisory notes (section 5). Runs even if the drawdown check fails (you get a message). Then the expiry sweep. |
+| 12:30 and 15:00 | review | Reviews the agent's own positions. May propose a full **exit** or a **trim** (half the holding; needs your approval). Stop changes come only as advisory notes (section 5). Runs even if the drawdown check fails (you get a message). Then the expiry sweep. |
 | 15:55 | eod_cancel | Cancels entries that have not filled (no carry-over to tomorrow). A part-filled entry keeps a stop for the shares it bought. Then checks every agent stop against what the agent holds and fixes stops that cover too little or too much. |
 | 16:30 | journal | NAV, P&L by position and by idea source, and a short lessons note. `/journal` shows it. |
 
@@ -196,9 +196,11 @@ cannot change them. Defaults:
   manual split. **If you already sold by hand, v1 has no clean fix:** there is no command
   to clear the records, and that symbol stays blocked for new agent entries. See Known
   limitations.
-- **Trims are disabled** until the paper check in section 6 (item 5) passes. When the PM
-  wants to trim, you get an advisory note, and nothing is sent. A **stop change**
-  (`adjust_stop`) also arrives as an advisory note only. Move the stop yourself in TWS if
+- **Trims** sell half of the agent's holding (at least 1 share) and need your approval.
+  After a trim fill the agent re-checks the stop and raises or re-places it if it no
+  longer covers what is left. The paper check in section 6 (item 5) has not been done
+  yet. A **stop change**
+  (`adjust_stop`) arrives as an advisory note only. Move the stop yourself in TWS if
   you agree.
 - **Stock entries far from the market are dropped.** If Claude's entry price is more
   than 0.5% from the live mid (`price_tolerance_stock_pct`), the idea is dropped. This
@@ -226,7 +228,7 @@ cannot change them. Defaults:
 ## 6. Paper verification checklist
 
 Some behaviour can only be proven on a real paper account. Please run these and tell the
-developer what you saw. Until item 5 passes, trims stay off.
+developer what you saw.
 
 1. **Smoke test.** Stop the agent first (`launchctl unload ...`): two programs on one
    bot get in each other's way. Then run `uv run python scripts/smoke_paper.py`.
@@ -269,8 +271,8 @@ developer what you saw. Until item 5 passes, trims stay off.
 5. **OCA exit.** When you approve an exit, the agent sends a new stop and a DAY exit in
    one OCA group (type 2).
    - Look for: when the exit fills, the stop shrinks by exactly the filled quantity (or
-     is cancelled if fully filled). Nothing is sold twice. Trims stay disabled until this
-     passes.
+     is cancelled if fully filled). Nothing is sold twice. After the first approved trim,
+     also check that the stop covers exactly the shares left.
 6. **Cancel across client ids.** The agent talks to IB as client id 17
    (`ib_client_id`). Approve an entry far enough from the market that it stays working.
    Then stop the agent, change `ib_client_id` to 18, start it, and send `/halt`. Set it
@@ -390,8 +392,8 @@ Claude is not a licensed advisor. These are your calls.
 
 - If you sell the agent's shares by hand, that symbol stays blocked for new agent entries.
   There is no command to clear it yet. Its stop also stays live until you cancel it.
-- No adding to positions (one lot per instrument). No trims until the OCA paper check
-  passes. Stop moves are advice only.
+- No adding to positions (one lot per instrument). Trims are not yet verified
+  on paper (section 6, item 5). Stop moves are advice only.
 - Below-market "pullback" stock entries are dropped by the 0.5% price tolerance.
 - After an outage longer than a day, fills from earlier days are not caught up. You get a
   mismatch message and fix it by hand.

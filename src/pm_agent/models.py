@@ -126,6 +126,7 @@ class Proposal(BaseModel):
     regime: Regime
     state: ProposalState = "pending"
     block_reason: str | None = None
+    fallback: bool = False  # the day's fallback idea (Limits.fallback_idea), or its exit
 
     @computed_field  # type: ignore[prop-decorator]
     @property

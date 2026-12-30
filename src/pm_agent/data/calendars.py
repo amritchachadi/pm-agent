@@ -6,6 +6,7 @@
 * ``econ_events``: the hand-maintained ``config/econ_calendar.yaml`` (owner maintains it).
 """
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
@@ -28,12 +29,27 @@ _HEADERS = {
 DEFAULT_CFG = Path(__file__).resolve().parents[3] / "config"
 ECON_LOOKAHEAD_DAYS = 2
 EARNINGS_SESSIONS = 10
+# Nasdaq answers in 8-10 s (measured 2026-12-14); a 5 s timeout lost every date.
+NASDAQ_TIMEOUT_S = 30.0
+EARNINGS_CONCURRENCY = 6
 
 EarningsFetch = Callable[[date], Awaitable[dict]]
 
 
+class EarningsDates(dict):
+    """``{symbol: earliest earnings date}`` that also says how far the calendar was read.
+
+    ``through`` is the last session whose request answered, or None when none did. A
+    symbol missing from the dict means "nothing before ``through``", not "unknown".
+    """
+
+    def __init__(self, *args, through: date | None = None) -> None:
+        super().__init__(*args)
+        self.through = through
+
+
 async def _nasdaq_fetch(d: date) -> dict:
-    async with httpx.AsyncClient(timeout=5.0, headers=_HEADERS) as c:
+    async with httpx.AsyncClient(timeout=NASDAQ_TIMEOUT_S, headers=_HEADERS) as c:
         r = await c.get(NASDAQ_URL, params={"date": d.isoformat()})
         r.raise_for_status()
         return r.json()
@@ -51,27 +67,39 @@ def _sessions(start: date, n: int) -> list[date]:
 
 
 async def earnings_dates(symbols: list[str], today: date | None = None,
-                         fetch: EarningsFetch | None = None) -> dict[str, date]:
+                         fetch: EarningsFetch | None = None) -> EarningsDates:
     """Earliest upcoming earnings date per symbol within the next 10 sessions."""
     fetch = fetch or _nasdaq_fetch
     today = today or datetime.now(ZoneInfo("America/New_York")).date()
     wanted = {s.upper() for s in symbols}
-    out: dict[str, date] = {}
+    out = EarningsDates()
     try:
         days = _sessions(today, EARNINGS_SESSIONS)
     except Exception as e:  # noqa: BLE001
         log.warning("earnings calendar: session lookup failed: %r", e)
-        return {}
-    for d in days:
+        return EarningsDates()
+    gate = asyncio.Semaphore(EARNINGS_CONCURRENCY)
+
+    async def one(d: date) -> list | None:
         try:
-            payload = await fetch(d)
-            rows = ((payload or {}).get("data") or {}).get("rows") or []
-            for row in rows:
-                sym = str(row.get("symbol", "")).upper()
-                if sym in wanted and sym not in out:
-                    out[sym] = d
+            async with gate:
+                payload = await fetch(d)
+            return ((payload or {}).get("data") or {}).get("rows") or []
         except Exception as e:  # noqa: BLE001
             log.warning("earnings calendar failed for %s: %r", d, e)
+            return None
+
+    # gather keeps the order of ``days``, so the earliest date still wins.
+    through: date | None = None
+    for d, rows in zip(days, await asyncio.gather(*(one(d) for d in days))):
+        if rows is None:
+            continue
+        through = d
+        for row in rows:
+            sym = str(row.get("symbol", "")).upper()
+            if sym in wanted and sym not in out:
+                out[sym] = d
+    out.through = through
     return out
 
 

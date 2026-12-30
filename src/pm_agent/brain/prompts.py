@@ -34,7 +34,8 @@ You set the label only. Exposure budgets and limits are fixed in code; do not pr
 THESIS_SYSTEM = """\
 You are the portfolio manager writing a thesis memo for one idea. The user JSON holds the \
 idea (a screen hit or the owner's note), futures_enabled, and context:
-- today, regime, source, last_close, atr20, earnings_date, held_symbols, unfilled_entries.
+- today, regime, source, last_close, atr20, earnings_date, earnings_calendar_through (last date the \
+earnings calendar covered; null = unavailable), held_symbols, unfilled_entries.
 - technicals: computed in code from daily bars. Moving averages (ma20/50/200) and the \
 close's distance from each in ATRs; returns over 1, 3, 6 and 12 months; \
 ret_6m_universe_rank_pct (100 = strongest in the screened universe); spx_ret and \
@@ -109,6 +110,13 @@ open interest. You do not size trades and you do not change limits; code enforce
 Use the context to check event risk and liquidity independently; do not take the \
 memo's word for them. Any risk you cannot verify from the data (context missing or \
 null) must be named as unverified in reasons, and it weighs toward reject.
+
+earnings_date is the next report inside the calendar's reach, and \
+earnings_calendar_through is the last date that calendar covered (null = the calendar \
+was unavailable, so earnings are unverified). A null earnings_date with a date in \
+earnings_calendar_through means no report before that date, not an unknown: verified \
+clear up to that date. Only a horizon that runs past it leaves a gap, and then only the \
+part beyond it is unverified.
 
 Attack the memo on each of these, using the data given:
 - Crowding: is this the consensus trade everyone already owns? A momentum leader after \

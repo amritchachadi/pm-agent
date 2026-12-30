@@ -2,7 +2,7 @@
 no network, no gateway."""
 
 import math
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -317,6 +317,7 @@ class StubIB:
         self.execDetailsEvent = _Ev()
         self.orderStatusEvent = _Ev()
         self.disconnectedEvent = _Ev()
+        self.errorEvent = _Ev()
 
     async def connectAsync(self, host, port, clientId, **kw):
         self.connected = True
@@ -544,8 +545,13 @@ class OrderStub(StubIB):
 
     def placeOrder(self, contract, order):
         super().placeOrder(contract, order)
+        # IB rejects a new order whose id is not above every id already sent (Error 103);
+        # it does not raise, the order just comes back cancelled.
+        known = {t.order.orderId for t in self.trades}
+        stale = order.orderId not in known and order.orderId <= max(known, default=0)
         t = Trade(contract=contract, order=order,
-                  orderStatus=OrderStatus(orderId=order.orderId, status="Submitted"))
+                  orderStatus=OrderStatus(orderId=order.orderId,
+                                          status="Cancelled" if stale else "Submitted"))
         self.trades.append(t)
         return t
 
@@ -596,6 +602,62 @@ async def test_place_exit_cancels_stop_then_sends_oca_pair():
     assert (stop_o.orderId, exit_o.orderId) == (stop_id, exit_id)
     assert stop_o.orderRef == "pm-abc:stop" and exit_o.orderRef == "pm-x1:exit"
     assert stop_o.ocaGroup == exit_o.ocaGroup == "oca-x1" and stop_o.ocaType == exit_o.ocaType == 2
+
+
+def rejected(ib):
+    """Refs of orders the stub refused for a stale order id."""
+    return [t.order.orderRef for t in ib.trades
+            if t.order.orderRef != "pm-abc:stop" and t.orderStatus.status == "Cancelled"]
+
+
+async def test_place_exit_sends_order_ids_in_increasing_order():
+    """IB Error 103 on 2026-12-24: the exit was numbered before the stop but sent after it."""
+    ib = OrderStub()
+    held(ib)
+    working_stop(ib)
+    await IBBroker(Mandate(), ib=ib, cancel_timeout_s=0.2).place_exit(prop(**EXIT))
+    ids_sent = [o.orderId for _, o in ib.placed]
+    assert ids_sent == sorted(ids_sent)
+    assert [t.orderStatus.status for t in ib.trades[1:]] == ["Submitted", "Submitted"]
+
+
+async def test_order_placed_during_stop_cancel_does_not_stale_the_exit_ids():
+    import asyncio
+
+    ib = OrderStub(cancel="never")
+    held(ib)
+    stop = working_stop(ib)
+    broker = IBBroker(Mandate(), ib=ib, cancel_timeout_s=1.0)
+    task = asyncio.create_task(broker.place_exit(prop(**EXIT)))
+    while not ib.cancelled:
+        await asyncio.sleep(0.01)
+    await broker.place_entry(prop(id="other", instrument=Instrument(kind="STK", symbol="MSFT")))
+    stop.orderStatus.status = "Cancelled"  # IB confirms the cancel afterwards
+    await task
+    assert rejected(ib) == []
+
+
+class SlowQualifyStub(OrderStub):
+    async def qualifyContractsAsync(self, c):
+        import asyncio
+
+        if c.symbol == "AAPL":
+            await asyncio.sleep(0.05)
+        return await super().qualifyContractsAsync(c)
+
+
+@pytest.mark.parametrize("path", ["entry", "stop"])
+async def test_slow_contract_lookup_does_not_stale_order_ids(path):
+    import asyncio
+
+    ib = SlowQualifyStub()
+    held(ib)
+    broker = IBBroker(Mandate(), ib=ib)
+    slow = (broker.place_entry(prop()) if path == "entry"
+            else broker.place_stop("pm-abc", STK, 10, 95.0))
+    fast = broker.place_entry(prop(id="other", instrument=Instrument(kind="STK", symbol="MSFT")))
+    await asyncio.gather(slow, fast)
+    assert [t.orderStatus.status for t in ib.trades] == ["Submitted"] * len(ib.trades)
 
 
 async def test_place_exit_aborts_when_cancel_not_confirmed():
@@ -687,7 +749,7 @@ async def test_concurrent_place_entry_same_ref_places_once():
     assert len(ib.placed) == 2  # one parent + its stop
 
 
-# --- fix round 2: agent coverage, trims off, unprotected window, shared deadline --------
+# --- fix round 2: agent coverage, unprotected window, shared deadline --------
 
 async def test_replacement_stop_covers_agent_qty_not_manual_shares():
     ib = OrderStub()
@@ -726,19 +788,7 @@ async def test_place_stop_capped_by_other_agent_stops():
     await broker.place_stop("pm-other", STK, 5, 95.0)
 
 
-async def test_trims_disabled_by_default():
-    ib = OrderStub()
-    held(ib)
-    working_stop(ib)
-    with pytest.raises(ExitAborted, match="trims disabled"):
-        await IBBroker(Mandate(), ib=ib).place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
-    assert ib.placed == [] and ib.cancelled == []
-
-
-async def test_trim_flow_when_enabled(monkeypatch):
-    import pm_agent.broker.ib as ibmod
-
-    monkeypatch.setattr(ibmod, "TRIMS_ENABLED", True)
+async def test_trim_flow():
     ib = OrderStub()
     held(ib)
     working_stop(ib)
@@ -1102,3 +1152,141 @@ async def test_spread_liquidity_is_the_widest_leg_not_the_combo(monkeypatch):
     liq = await broker.liquidity(ACN_SPREAD)
     assert liq.spread_pct == pytest.approx(0.2 / 3.0 * 100)
     assert liq.open_interest == 500
+
+
+# --- FX dark (weekend): fall back to the last good rate ---------------------------------
+
+class FxStubIB:
+    """accountValues + Forex tickers only; ``mid`` None = FX closed (no quote)."""
+
+    def __init__(self, values, mid=None):
+        self.values, self.mid = values, mid
+        self.disconnectedEvent = _Ev()
+        self.errorEvent = _Ev()
+        self.execDetailsEvent = _Ev()
+        self.orderStatusEvent = _Ev()
+
+    def accountValues(self, account):
+        return self.values
+
+    async def reqTickersAsync(self, *contracts):
+        return [SimpleNamespace(midpoint=lambda: self.mid if self.mid is not None
+                                else float("nan"))]
+
+
+EUR_NAV = [av("NetLiquidation", "4600", "EUR"), av("ExchangeRate", "1.00", "EUR")]
+
+
+async def test_usd_rates_falls_back_to_last_good_rate_with_warning(caplog):
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b = IBBroker(Mandate(mode="dry_run"), ib=ib)
+    assert (await b._usd_rates())["EUR"] == pytest.approx(1.087)
+    ib.mid = None  # weekend: no quote, no ExchangeRate for USD
+    with caplog.at_level("WARNING"):
+        rates = await b._usd_rates()
+    assert rates["EUR"] == pytest.approx(1.087)
+    assert await b.nav_usd() == pytest.approx(4600 * 1.087)
+    assert any("stale" in r.message.lower() for r in caplog.records)
+
+
+async def test_usd_rates_raises_when_never_had_a_rate():
+    b = IBBroker(Mandate(mode="dry_run"), ib=FxStubIB(EUR_NAV))
+    with pytest.raises(ValueError, match="EUR->USD"):
+        await b._usd_rates()
+
+
+async def test_usd_rates_stale_rate_expires():
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b = IBBroker(Mandate(mode="dry_run"), ib=ib)
+    await b._usd_rates()
+    b._fx_ts = datetime.now(UTC) - timedelta(days=6)
+    ib.mid = None
+    with pytest.raises(ValueError, match="EUR->USD"):
+        await b._usd_rates()
+
+
+async def test_usd_rates_uses_persisted_rate_after_restart():
+    saved = []
+    ib = FxStubIB(EUR_NAV, mid=1.087)
+    b1 = IBBroker(Mandate(mode="dry_run"), ib=ib, fx_save=lambda r, t: saved.append((r, t)))
+    await b1._usd_rates()
+    assert saved and saved[-1][0] == pytest.approx(1.087)
+    ib2 = FxStubIB(EUR_NAV)  # fresh process, FX dark
+    b2 = IBBroker(Mandate(mode="dry_run"), ib=ib2, fx_load=lambda: saved[-1])
+    assert (await b2._usd_rates())["EUR"] == pytest.approx(1.087)
+
+
+class SlowStockStub(OrderStub):
+    """The stock's ticker is empty the first ``empty_first`` times it is asked, as
+    delayed data is right after the open, then has a market."""
+
+    def __init__(self, empty_first):
+        super().__init__()
+        self.empty_first = empty_first
+        self.asks = 0
+
+    async def qualifyContractsAsync(self, c):
+        c.conId = c.conId or 1
+        return [c]
+
+    async def reqTickersAsync(self, c):
+        self.asks += 1
+        if self.asks <= self.empty_first:
+            return [Ticker(contract=c)]
+        return [Ticker(contract=c, bid=100.0, ask=100.2, time=NOW)]
+
+
+_STK = Instrument(kind="STK", symbol="PLTR")
+
+
+async def test_stock_quote_is_retried_until_the_delayed_market_arrives(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowStockStub(empty_first=2)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(_STK)
+    assert q.mid == pytest.approx(100.1) and ib.asks == 3
+
+
+async def test_stock_quote_retries_are_bounded(monkeypatch):
+    import pm_agent.broker.ib as ibmod
+
+    monkeypatch.setattr(ibmod, "_LEG_RETRY_S", 0.0)
+    ib = SlowStockStub(empty_first=99)
+    broker = IBBroker(Mandate(mode="paper", market_data="delayed"), ib=ib)
+    q = await broker.quote(_STK)
+    assert q.mid is None and ib.asks == ibmod._LEG_QUOTE_TRIES
+
+
+# --- dead link behind a live socket -----------------------------------------------------------
+
+async def test_link_ok_is_false_when_ib_does_not_answer(monkeypatch):
+    import asyncio
+
+    import pm_agent.broker.ib as mod
+
+    monkeypatch.setattr(mod, "_REQ_TIMEOUT_S", 0.01)
+    stub = OrderStub()
+    b = IBBroker(Mandate(), ib=stub)
+    b.is_connected = lambda: True
+    assert await b.link_ok()
+
+    async def silent():
+        await asyncio.sleep(5)
+
+    stub.reqAllOpenOrdersAsync = silent
+    assert not await b.link_ok()
+    b.is_connected = lambda: False
+    assert not await b.link_ok()
+
+
+def test_link_loss_codes_are_tracked():
+    b = IBBroker(Mandate(), ib=OrderStub())
+    assert not b.link_lost()
+    b._on_error(-1, 1100, "lost", None)
+    assert b.link_lost()
+    b._on_error(-1, 2104, "farm ok", None)
+    assert b.link_lost()
+    b._on_error(-1, 1102, "restored", None)
+    assert not b.link_lost()

@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime
 import pytest
 
 from pm_agent.approval.lifecycle import Approvals
-from pm_agent.broker import ib
 from pm_agent.brain.pm import JournalNote, ReviewAction
 from pm_agent.config import Limits, Mandate, Schedule, Settings
 from pm_agent.cycle import PMCycle
@@ -152,9 +151,18 @@ class Env:
         async def no_earnings(syms, d):
             return {}
 
+        self.sleeps: list[float] = []
+
+        async def sleep(seconds):
+            self.sleeps.append(seconds)
+            if self.on_sleep:
+                self.on_sleep()
+
+        self.on_sleep = None
         self.cycle = PMCycle(self.settings, self.broker, self.llm, self.store,
                              self.approvals, self.executor, clock, notifier=self.notes,
-                             cfg_dir=cfg, econ_fn=no_econ, earnings_fn=no_earnings)
+                             cfg_dir=cfg, econ_fn=no_econ, earnings_fn=no_earnings,
+                             sleep=sleep)
         for s in list(watchlist) + list(universe):
             self.broker.set_bars(s, make_bars(trend(260, 0.0005)))
             self.stock(s)
@@ -341,8 +349,7 @@ async def test_exit_sized_to_agent_qty_only(env):
     assert x.stop_price is None
 
 
-async def test_trim_sized_within_agent_qty(env, monkeypatch):
-    monkeypatch.setattr(ib, "TRIMS_ENABLED", True)
+async def test_trim_sized_within_agent_qty(env):
     env.agent_entry(stk("AAA"), 6)
     env.broker.add_position(pos(stk("AAA"), 16))
     env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
@@ -615,18 +622,6 @@ async def test_stock_without_quote_dropped(tmp_path):
     assert any(d["reason"] == "no quote" for d in e.dropped())
 
 
-async def test_trim_is_advisory_while_trims_disabled(env, monkeypatch):
-    monkeypatch.setattr(ib, "TRIMS_ENABLED", False)
-    env.agent_entry(stk("AAA"), 6)
-    env.broker.add_position(pos(stk("AAA"), 6))
-    env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
-    await env.cycle.review()
-    assert env.submitted() == []
-    assert any("PM suggests trimming AAA" in t for t in env.notes.texts)
-    (adv,) = env.store.list_events("advisory")
-    assert adv["action"] == "trim"
-
-
 async def test_proposals_without_morning_notifies(env):
     await env.cycle.proposals()
     assert any("morning meeting" in t for t in env.notes.texts)
@@ -845,3 +840,291 @@ async def test_risk_officer_is_told_the_account_mode(tmp_path):
     await e.cycle.proposals()
     (ro,) = e.llm.of(RiskVerdict)
     assert ro["mode"] == e.cycle._settings.mandate.mode
+
+
+async def test_risk_context_says_how_far_the_earnings_calendar_reaches(tmp_path):
+    from pm_agent.data.calendars import EarningsDates
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)),
+                  risk=REJECT)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+
+    async def earnings(universe, today):
+        return EarningsDates({}, through=date(2026, 12, 22))
+
+    e.cycle._earnings_fn = earnings
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (ro,) = e.llm.of(RiskVerdict)
+    assert ro["context"]["earnings_calendar_through"] == "2026-12-22"
+
+
+def test_risk_officer_prompt_explains_the_calendar_horizon():
+    from pm_agent.brain.prompts import RISK_OFFICER_SYSTEM
+    assert "earnings_calendar_through" in RISK_OFFICER_SYSTEM
+
+
+# ---------- a market that ran a little past the memo's entry ----------
+# The memo's entry is a daily-bar level (the last close); the delayed quote is the open.
+# Tolerance is 0.5%, but a normal gap is a fraction of the ATR (about 2.3 on these bars),
+# so a small run-up re-anchors the entry to the market when the trade still pays 2:1.
+
+async def _run_one(tmp_path, **memo_kw):
+    llm = FakeLLM(regime=RISK_ON,
+                  thesis=thesis_by_idea(lambda s: stock_memo(s, **memo_kw)), risk=PASS)
+    e = Env(tmp=tmp_path, watchlist=("AAA",), universe=(), llm=llm)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    return e
+
+
+async def test_stock_small_run_above_entry_reanchors_to_market(tmp_path):
+    # mid 100 is 1.0% over the 99 entry (> 0.5% tolerance) but under half an ATR;
+    # stop 94 / target 115 still pays 15 for 6 at the market (2.5:1).
+    e = await _run_one(tmp_path, entry=99.0, stop=94.0, target=115.0)
+    (p,) = e.submitted()
+    assert p.limit_price == pytest.approx(100.0)
+    assert p.memo.entry == pytest.approx(100.0)
+    assert p.stop_price == pytest.approx(94.0) and p.memo.target == pytest.approx(115.0)
+    assert p.max_loss_usd == pytest.approx(p.qty * 6.0)  # sized on the real risk per share
+
+
+async def test_stock_run_above_entry_dropped_when_reward_risk_falls_below_two(tmp_path):
+    # Same 1.0% gap, but the target is close: 8 for 6 at the market is 1.3:1.
+    e = await _run_one(tmp_path, entry=99.0, stop=94.0, target=108.0)
+    assert e.submitted() == []
+    (d,) = [d for d in e.dropped() if d["stage"] == "quote"]
+    assert "reward" in d["reason"] and "1.3" in d["reason"]
+    assert e.llm.of(RiskVerdict) == []
+
+
+async def test_stock_run_above_entry_beyond_half_an_atr_still_dropped(tmp_path):
+    # 2% over the entry is almost a whole ATR: the idea has left without us.
+    e = await _run_one(tmp_path, entry=98.0, stop=93.0, target=120.0)
+    assert e.submitted() == []
+    assert any("entry far from market" in d["reason"] for d in e.dropped())
+
+
+# ---------- daily fallback idea (paper only) ----------
+
+REVISE = RiskVerdict(decision="revise", reasons=["event risk unverified"])
+
+
+def fallback_env(tmp_path, *, risk=REJECT, watch=("AAA", "BBB"), mandate=None, **limits):
+    llm = FakeLLM(regime=RISK_ON, thesis=thesis_by_idea(lambda s: stock_memo(s)), risk=risk)
+    e = Env(tmp=tmp_path, watchlist=watch, universe=(), llm=llm)
+    s = e.settings.model_copy(update={
+        "limits": Limits(**{"fallback_idea": True, **limits}),
+        "mandate": mandate or Mandate()})
+    e.settings = e.cycle._settings = e.approvals._settings = s
+    return e
+
+
+async def _propose(e):
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    return e.submitted()
+
+
+async def test_fallback_sends_one_idea_at_half_size_with_objections(tmp_path):
+    (p,) = await _propose(fallback_env(tmp_path, risk=REJECT))
+    # 1% of 5,000 over a 5.00 stop distance is 10 shares, capped at 20% of NAV = 10
+    assert p.fallback and p.qty == 5
+    assert p.max_loss_usd == pytest.approx(25.0) and p.exposure_usd == pytest.approx(500.0)
+    assert p.verdict.decision == "reject" and "crowded trade" in p.verdict.reasons
+
+
+async def test_fallback_prefers_revise_over_reject(tmp_path):
+    e = fallback_env(tmp_path, risk=[REJECT, REVISE])
+    (p,) = await _propose(e)
+    assert p.instrument.symbol == "BBB"
+
+
+async def test_no_fallback_when_an_idea_passes(tmp_path):
+    subs = await _propose(fallback_env(tmp_path, risk=[REJECT, PASS]))
+    assert [(p.instrument.symbol, p.fallback) for p in subs] == [("BBB", False)]
+
+
+async def test_no_second_entry_the_same_day(tmp_path):
+    e = fallback_env(tmp_path)
+    await _propose(e)
+    assert len(await _propose(e)) == 1
+
+
+@pytest.mark.parametrize("kw", [{"fallback_idea": False},
+                                {"mandate": Mandate(mode="live", live_trading=True)},
+                                {"mandate": Mandate(mode="dry_run")}])
+async def test_fallback_is_off_by_default_and_paper_only(tmp_path, kw):
+    assert Limits().fallback_idea is False
+    assert await _propose(fallback_env(tmp_path, **kw)) == []
+
+
+async def test_fallback_never_breaks_a_hard_limit(tmp_path):
+    e = fallback_env(tmp_path, regime_budget_pct={"risk_on": 5, "neutral": 5, "risk_off": 5})
+    assert await _propose(e) == []
+    assert any(d["stage"] == "fallback" and "gross exposure" in d["reason"]
+               for d in e.dropped())
+
+
+async def test_fallback_needs_a_risk_review(tmp_path):
+    assert await _propose(fallback_env(tmp_path, risk=None)) == []
+
+
+async def test_fallback_can_halve_an_idea_that_was_too_big_for_the_budget(tmp_path):
+    e = fallback_env(tmp_path, risk=PASS,
+                     regime_budget_pct={"risk_on": 12, "neutral": 12, "risk_off": 12})
+    (p,) = await _propose(e)
+    assert p.fallback and p.exposure_usd == pytest.approx(500.0)
+
+
+async def test_candidates_survive_a_portfolio_failure(tmp_path):
+    e = fallback_env(tmp_path)
+    await e.cycle.morning()
+    real = e.cycle.portfolio
+
+    async def down():
+        raise TimeoutError
+
+    e.cycle.portfolio = down
+    with pytest.raises(TimeoutError):
+        await e.cycle.proposals()
+    e.cycle.portfolio = real
+    await e.cycle.proposals()
+    assert len(e.submitted()) == 1
+
+
+@pytest.mark.parametrize("entered, closes", [
+    (datetime(2026, 12, 1, 15, 0, tzinfo=UTC), True),    # 5 sessions before Tue 8 Dec
+    (datetime(2026, 12, 2, 15, 0, tzinfo=UTC), False)])  # 4 sessions
+async def test_fallback_trade_is_closed_after_five_sessions(tmp_path, entered, closes):
+    e = fallback_env(tmp_path)
+    p = e.agent_entry(stk("AAA"), 5)
+    e.store.save_proposal(p.model_copy(update={"created_at": entered, "fallback": True}))
+    e.broker.add_position(pos(stk("AAA"), 5))
+    e.llm.handlers[ReviewAction] = ReviewAction(action="hold", new_stop=None, reason="ok")
+    await e.cycle.review()
+    subs = e.submitted()
+    assert [(x.kind, x.qty, x.fallback) for x in subs] == ([("exit", 5, True)] if closes else [])
+
+
+async def test_ordinary_trade_has_no_time_limit(tmp_path):
+    e = fallback_env(tmp_path)
+    p = e.agent_entry(stk("AAA"), 5)
+    e.store.save_proposal(p.model_copy(update={
+        "created_at": datetime(2026, 11, 2, 15, 0, tzinfo=UTC)}))
+    e.broker.add_position(pos(stk("AAA"), 5))
+    e.llm.handlers[ReviewAction] = ReviewAction(action="hold", new_stop=None, reason="ok")
+    await e.cycle.review()
+    assert e.submitted() == []
+
+
+# ---------- quote and market-data retries, option alerts ----------
+
+
+def option_env(tmp_path, *, watchlist=("AAPL",), thesis=None) -> Env:
+    llm = FakeLLM(regime=RISK_ON,
+                  thesis=thesis_by_idea(thesis or (lambda s: call_memo(s))),
+                  risk=PASS)
+    return Env(tmp=tmp_path, watchlist=watchlist, universe=(), llm=llm)
+
+
+def price_option(e, bid=0.39, ask=0.41):
+    e.broker.set_quote(OPT, bid=bid, ask=ask, last=None, ts=NOW)
+
+
+async def test_option_quote_that_arrives_late_is_still_proposed(tmp_path):
+    e = option_env(tmp_path)
+
+    def arrive():
+        price_option(e)
+        e.broker.set_liquidity(OPT, GOOD_OPT_LIQ)
+
+    e.on_sleep = arrive
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (p,) = e.submitted()
+    assert p.instrument == OPT
+    assert e.dropped() == []
+    assert e.sleeps == [90.0]
+
+
+async def test_option_with_missing_open_interest_is_retried_before_review(tmp_path):
+    e = option_env(tmp_path)
+    price_option(e)
+    e.broker.set_liquidity(OPT, Liquidity(adv=None, spread_pct=5.0, open_interest=None))
+    e.on_sleep = lambda: e.broker.set_liquidity(OPT, GOOD_OPT_LIQ)
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert len(e.submitted()) == 1
+    assert len(e.llm.of(RiskVerdict)) == 1  # not reviewed until the data was complete
+
+
+async def test_option_whose_price_moved_during_the_review_is_repriced(tmp_path):
+    e = option_env(tmp_path)
+    price_option(e)
+    e.broker.set_liquidity(OPT, GOOD_OPT_LIQ)
+
+    def review(payload):
+        price_option(e, bid=0.44, ask=0.46)
+        return PASS
+
+    e.llm.handlers[RiskVerdict] = review
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    (p,) = e.submitted()
+    assert p.limit_price == pytest.approx(0.45)
+    assert len(e.llm.of(RiskVerdict)) == 2  # the new price was reviewed too
+
+
+async def test_timeout_while_quoting_is_retried(env):
+    calls = []
+    orig = env.broker.quote
+
+    async def flaky(inst):
+        calls.append(inst)
+        if len(calls) == 1:
+            raise TimeoutError
+        return await orig(inst)
+
+    env.broker.quote = flaky
+    await env.cycle.morning()
+    env.cycle.candidates = env.cycle.candidates[:1]
+    await env.cycle.proposals()
+    assert len(env.submitted()) == 1
+
+
+async def test_data_retries_stop_after_two_waits_and_option_drop_is_alerted(tmp_path):
+    e = option_env(tmp_path, watchlist=("AAPL", "BBB"),
+                   thesis=lambda s: call_memo(s) if s == "AAPL" else stock_memo(s))
+    await e.cycle.morning()
+    await e.cycle.proposals()
+    assert [p.instrument.symbol for p in e.submitted()] == ["BBB"]
+    assert e.sleeps == [90.0, 90.0]
+    assert [d["symbol"] for d in e.dropped()] == ["AAPL"]  # logged once, not per try
+    (alert,) = [t for t in e.notes.texts if t.startswith("Option ideas not sent")]
+    assert "AAPL long call (quote): no quote" in alert
+
+
+async def test_option_data_failures_in_morning_are_alerted(tmp_path):
+    e = option_env(tmp_path, thesis=lambda s: stock_memo(s))
+
+    async def boom(symbol):
+        raise TimeoutError
+
+    e.broker.option_chain = boom
+    await e.cycle.morning()
+    (alert,) = [t for t in e.notes.texts if t.startswith("Option data missing")]
+    assert "AAPL: option chain failed (TimeoutError)" in alert
+    assert e.sleeps == [5.0]  # asked twice before giving up
+
+
+async def test_review_alerts_on_unfilled_option_entry(env):
+    p = entry(OPT, 1, "working", exposure=40.0, max_loss=40.0)
+    env.store.save_proposal(p)
+    await env.cycle.review()
+    assert any("Option order not filled yet: AAPL" in t for t in env.notes.texts)
+
+
+async def test_review_alerts_when_an_agent_option_is_missing_at_broker(env):
+    env.agent_entry(OPT, 1)
+    await env.cycle.review()
+    assert any("AAPL option position is not at the broker" in t for t in env.notes.texts)

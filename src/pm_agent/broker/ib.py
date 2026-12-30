@@ -27,7 +27,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 import pandas as pd
@@ -78,6 +78,10 @@ from pm_agent.risk.limits import Liquidity
 
 log = logging.getLogger(__name__)
 
+# FX is dark Fri ~22:00 to Sun ~22:00 UTC; a last-good rate this old is still usable
+# (logged as stale). Older than this, fail loudly rather than size on a dead number.
+FX_STALE_MAX_AGE = timedelta(days=5)
+
 _STOP_KINDS = {"STK", "FUT"}
 _EXIT_KINDS = {"exit", "trim", "expiry_close"}
 _OPTION_KINDS = {"OPT", "FOP", "SPREAD"}
@@ -93,9 +97,6 @@ _IV_WAIT_S = 4.0
 STOP_CANCEL_TIMEOUT_S = 10.0  # how long place_exit waits for IB to confirm a stop cancel
 OCA_REDUCE_WITH_BLOCK = 2  # IB ocaType: a fill on one order reduces the others
 _PLACE_STOP_KINDS = {"STK", "FUT", "FOP"}
-# IB documents ocaType 2 as "reduce with block", possibly proportionally: a trim could
-# then leave part of the position without a stop. Off until verified on paper.
-TRIMS_ENABLED = False
 
 
 # --- small helpers ----------------------------------------------------------------------
@@ -470,8 +471,17 @@ class IBBroker:
     """``Broker`` over ib_async. One instance per process; pass ``ib`` only in tests."""
 
     def __init__(self, mandate: Mandate, ib: IB | None = None,
-                 cancel_timeout_s: float = STOP_CANCEL_TIMEOUT_S) -> None:
+                 cancel_timeout_s: float = STOP_CANCEL_TIMEOUT_S,
+                 fx_load: Callable[[], tuple[float, datetime] | None] | None = None,
+                 fx_save: Callable[[float, datetime], None] | None = None) -> None:
         self._m = mandate
+        # Last good base->USD rate (USD per 1 base), for when FX is closed. ``fx_load`` /
+        # ``fx_save`` persist it across restarts (a weekend restart has no live rate).
+        self._fx_save: Callable[[float, datetime], None] | None = None
+        self._fx_rate: float | None = None
+        self._fx_ts: datetime | None = None
+        self._fx_saved: tuple[float, datetime] | None = None
+        self.attach_fx_store(fx_load, fx_save)
         self._cancel_timeout_s = cancel_timeout_s
         self._locks: dict[str, asyncio.Lock] = {}
         self._ib = ib if ib is not None else IB()
@@ -484,6 +494,23 @@ class IBBroker:
         self._ib.execDetailsEvent += self._on_exec
         self._ib.orderStatusEvent += self._on_status
         self._ib.disconnectedEvent += self._on_disconnected
+        self._link_lost = False
+        self._ib.errorEvent += self._on_error
+
+    def attach_fx_store(self, load: Callable[[], tuple[float, datetime] | None] | None,
+                        save: Callable[[float, datetime], None] | None) -> None:
+        """Persist the last good base->USD rate (see ``_usd_rates``)."""
+        self._fx_save = save
+        if load is None:
+            return
+        try:
+            loaded = load()
+        except Exception:
+            log.exception("could not load the saved FX rate")
+            return
+        if loaded is not None and self._fx_rate is None:
+            self._fx_rate, self._fx_ts = loaded
+            self._fx_saved = loaded
 
     # connection ----------------------------------------------------------------------
 
@@ -501,6 +528,7 @@ class IBBroker:
             self._ib.disconnect()
             raise
         self._account = accounts[0]
+        self._link_lost = False
         # 1 = live data, 3 = delayed (dry_run, or paper on free delayed quotes).
         delayed = self._delayed()
         self._ib.reqMarketDataType(3 if delayed else 1)
@@ -513,6 +541,28 @@ class IBBroker:
 
     def is_connected(self) -> bool:
         return bool(self._ib.isConnected())
+
+    def link_lost(self) -> bool:
+        return self._link_lost
+
+    async def link_ok(self) -> bool:
+        """The gateway keeps its API socket open after losing IB's servers, and requests
+        then time out: ask for something only a live link answers."""
+        if not self.is_connected():
+            return False
+        try:
+            await asyncio.wait_for(self._ib.reqAllOpenOrdersAsync(), _REQ_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - no answer, whatever the reason
+            log.warning("IB link check failed (%s: %s)", type(e).__name__, e)
+            return False
+        self._link_lost = False
+        return True
+
+    def _on_error(self, req_id: int, code: int, msg: str, contract: Any = None) -> None:
+        if code == 1100:  # gateway lost IB's servers
+            self._link_lost = True
+        elif code in (1101, 1102):  # restored
+            self._link_lost = False
 
     def on_disconnect(self, cb: DisconnectCallback) -> None:
         self._disc_cbs.append(cb)
@@ -592,15 +642,58 @@ class IBBroker:
     # account -------------------------------------------------------------------------
 
     async def _usd_rates(self) -> dict[str, float]:
+        """USD per unit of each currency. Live (ExchangeRate tag, else the Forex quote)
+        when possible, remembering the base->USD rate; with FX closed, the last good rate
+        (at most FX_STALE_MAX_AGE old) with a warning; else ValueError."""
         values = self._ib.accountValues(self._account)
+        _, base = _nav_value(values)
         try:
-            return usd_per_unit(values)
+            rates = usd_per_unit(values)
         except ValueError:
-            _, base = _nav_value(values)
-            (t,) = await asyncio.wait_for(
-                self._ib.reqTickersAsync(Forex(f"{base}USD")), _REQ_TIMEOUT_S
-            )
-            return usd_per_unit(values, base_usd=_num(t.midpoint()))
+            rates = None
+        if rates is None:
+            mid = None
+            try:
+                (t,) = await asyncio.wait_for(
+                    self._ib.reqTickersAsync(Forex(f"{base}USD")), _REQ_TIMEOUT_S
+                )
+                mid = _num(t.midpoint())
+            except Exception as e:
+                log.warning("no %sUSD quote (%s: %s)", base, type(e).__name__, e)
+            if mid is not None and _price(mid) is not None:
+                rates = usd_per_unit(values, base_usd=mid)
+        if rates is not None:
+            self._remember_fx(rates[base])
+            return rates
+        stale = self._stale_fx(base)
+        if stale is None:
+            raise ValueError(f"no {base}->USD rate (no ExchangeRate for USD and no FX quote, "
+                             "and no recent saved rate)")
+        return usd_per_unit(values, base_usd=stale)
+
+    def _remember_fx(self, rate: float) -> None:
+        now = datetime.now(UTC)
+        self._fx_rate, self._fx_ts = rate, now
+        saved = self._fx_saved
+        due = (saved is None or now - saved[1] >= timedelta(hours=1)
+               or abs(rate / saved[0] - 1) >= 1e-3)
+        if self._fx_save is not None and due:  # the store audits each save
+            self._fx_saved = (rate, now)
+            try:
+                self._fx_save(rate, now)
+            except Exception:
+                log.exception("could not save the FX rate")
+
+    def _stale_fx(self, base: str) -> float | None:
+        if self._fx_rate is None or self._fx_ts is None:
+            return None
+        age = datetime.now(UTC) - self._fx_ts
+        if age > FX_STALE_MAX_AGE:
+            log.error("saved %s->USD rate is %s old; too stale to use", base, age)
+            return None
+        log.warning("FX closed: using STALE %s->USD rate %.5f from %s (%s old)",
+                    base, self._fx_rate, self._fx_ts.isoformat(timespec="minutes"), age)
+        return self._fx_rate
 
     async def nav_usd(self) -> float:
         values = self._ib.accountValues(self._account)
@@ -670,9 +763,11 @@ class IBBroker:
         if inst.kind == "SPREAD" and self._delayed():
             return await self._spread_from_legs(inst)
         c = await self._contract(inst)
+        if inst.kind != "SPREAD":
+            return await self._leg_quote(c)
         (t,) = await asyncio.wait_for(self._ib.reqTickersAsync(c), _REQ_TIMEOUT_S)
         q = ticker_to_quote(t)
-        if inst.kind == "SPREAD" and q.mid is None:
+        if q.mid is None:
             return await self._spread_from_legs(inst)
         return q
 
@@ -687,8 +782,9 @@ class IBBroker:
         return spread_quote_from_legs(legs)
 
     async def _leg_quote(self, c: Contract) -> Quote:
-        """A leg's quote, asked again (``_LEG_QUOTE_TRIES`` times, ``_LEG_RETRY_S`` apart)
-        while its bid or ask is missing; the last answer if none is complete."""
+        """A quote, asked again (``_LEG_QUOTE_TRIES`` times, ``_LEG_RETRY_S`` apart)
+        while its bid or ask is missing; the last answer if none is complete. Delayed
+        data often answers empty right after the open, so single contracts retry too."""
         for i in range(_LEG_QUOTE_TRIES):
             if i:
                 await asyncio.sleep(_LEG_RETRY_S)
@@ -870,9 +966,10 @@ class IBBroker:
     async def place_entry(self, p: Proposal) -> list[int]:
         self._guard_mode("place_entry")
         async with self._lock(p.order_ref):
-            orders = build_entry_orders(p, self._ib.client.getReqId)
-            self._refuse_duplicate(orders[0].orderRef)
+            self._refuse_duplicate(role_order_ref(p.order_ref, "entry"))
             c = await self._contract(p.instrument)
+            # No await between numbering and sending: see place_exit.
+            orders = build_entry_orders(p, self._ib.client.getReqId)
             for o in orders:
                 self._ib.placeOrder(c, o)
         log.info("placed entry %s: %s", p.order_ref, [o.orderId for o in orders])
@@ -881,8 +978,6 @@ class IBBroker:
     async def place_exit(self, p: Proposal) -> list[int]:
         """See ``Broker.place_exit``: [exit_id] or [exit_id, new_stop_id]."""
         self._guard_mode("place_exit")
-        if p.kind == "trim" and not TRIMS_ENABLED:
-            raise ExitAborted("trims disabled until OCA reduce semantics are verified on paper")
         async with self._lock(p.order_ref), self._lock(p.instrument):
             self._refuse_duplicate(role_order_ref(p.order_ref, "exit"))
             c = await self._contract(p.instrument)
@@ -910,7 +1005,7 @@ class IBBroker:
             try:
                 exit_o, stop_o = build_protected_exit(
                     p, stops[0].order_ref, stops[0].price,  # type: ignore[arg-type]
-                    math.copysign(covered, held), self._ib.client.getReqId,
+                    math.copysign(covered, held), lambda: 0,  # numbered when sent
                 )
             except ValueError as e:
                 raise ExitAborted(str(e)) from e
@@ -918,7 +1013,10 @@ class IBBroker:
             for t in trades:
                 self._ib.cancelOrder(t.order)
             await self._await_cancels(trades)
+            # IB rejects an order id lower than one already sent (Error 103), so number
+            # each order as it goes out, not before the cancel wait.
             try:
+                stop_o.orderId = self._ib.client.getReqId()
                 self._ib.placeOrder(c, stop_o)
             except Exception as e:
                 raise ExitAborted(
@@ -926,6 +1024,7 @@ class IBBroker:
                     f"{p.instrument.symbol} is UNPROTECTED: re-arm with place_stop"
                 ) from e
             try:
+                exit_o.orderId = self._ib.client.getReqId()
                 self._ib.placeOrder(c, exit_o)
             except Exception as e:
                 raise ExitAborted(
@@ -953,9 +1052,9 @@ class IBBroker:
             room = stop_room(cap, await self._agent_stops(instrument), instrument, side)
             if qty > room:
                 raise ValueError(f"stop qty {qty} exceeds uncovered agent qty {max(room, 0):g}")
+            c = await self._contract(instrument)
             order = build_stop_order(entry_order_ref, side, qty, stop_price,
                                      self._ib.client.getReqId, role)
-            c = await self._contract(instrument)
             self._ib.placeOrder(c, order)
         log.info("placed stop %s (%s): %s", entry_order_ref, role, order.orderId)
         return order.orderId
