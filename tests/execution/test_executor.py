@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -317,14 +318,43 @@ async def test_exit_place_error_keeps_stop_alarm_armed(env):
     assert len(env.broker.placed_stops) == 1
 
 
-async def test_trim_aborts_and_keeps_stop(env):
-    entry, stop_id = await env.filled_stock_entry()
+async def _working_trim(env) -> tuple[Proposal, int, int]:
+    """A 10-share stock position with a 4-share trim working: (trim, exit id, stop id)."""
+    await env.filled_stock_entry()
+    env.broker.on_order_status(env.ex.on_order_status)
     t = env.add(kind="trim", side="SELL", qty=4, stop_price=None)
     await env.ex.execute(t.id)
-    assert env.state(t) == "failed"
-    assert "trims disabled" in env.last_note(t)
+    ((exit_id, stop_id, _),) = env.broker.oca_exits
+    return t, exit_id, stop_id
+
+
+async def test_trim_fill_leaves_the_rest_protected(env):
+    t, exit_id, stop_id = await _working_trim(env)
+    assert env.state(t) == "working" and env.broker.order(stop_id).qty == 10
+    await env.broker.emit_fill(exit_id, qty=4, price=101.0)
+    assert env.state(t) == "filled"
+    assert env.broker.order(stop_id).qty == 6
     assert env.broker.placed_stops == []
-    assert env.broker.order(stop_id).qty == 10
+
+
+async def test_trim_that_cancels_the_whole_stop_is_rearmed(env):
+    """IB may reduce OCA siblings proportionally: a fully filled trim would then cancel
+    the stop although shares are still held."""
+    t, exit_id, stop_id = await _working_trim(env)
+    price = env.broker.order(stop_id).price
+    ev = await env.broker.emit_fill(exit_id, qty=4, price=101.0, deliver=False)
+    del env.broker._orders[stop_id]
+    await env.ex.on_fill(ev)
+    (stop,) = [o for o in await env.broker.open_orders() if o.kind == "stop"]
+    assert (stop.qty, stop.price) == (6, price)
+
+
+async def test_partial_trim_that_over_shrinks_the_stop_is_raised(env):
+    t, exit_id, stop_id = await _working_trim(env)
+    ev = await env.broker.emit_fill(exit_id, qty=2, price=101.0, deliver=False)
+    env.broker._orders[stop_id] = replace(env.broker.order(stop_id), qty=5)  # half, not 2
+    await env.ex.on_fill(ev)
+    assert env.broker.order(stop_id).qty == 8
 
 
 def _abort_after_cancelling_stop(broker: FakeBroker) -> None:
@@ -957,7 +987,6 @@ async def test_short_working_child_raised_up_to_r(env):
     (q_entry,) = await env.orders(q.order_ref, "entry")
     (q_stop,) = await env.orders(q.order_ref, "stop")
     await env.broker.emit_fill(q_entry.ib_order_id, qty=6, price=100.0)
-    from dataclasses import replace
     env.broker._orders[q_stop.ib_order_id] = replace(q_stop, qty=2.0)  # shrunk outside
     await env.ex.verify_stops()
     assert env.broker.stop_qty_changes == [(q_stop.ib_order_id, 6)]
@@ -970,7 +999,6 @@ async def test_working_child_never_raised_above_entry_qty_gap_gets_own_stop(env)
     bracket child stops at 10 and the other 2 get a separate stop."""
     q = env.add(state="working", qty=10)
     q_entry, q_stop = await env.broker.place_entry(q)
-    from dataclasses import replace
     env.broker._orders[q_entry] = replace(env.broker.order(q_entry), filled=6.0)
     env.broker._orders[q_stop] = replace(env.broker.order(q_stop), qty=8.0)
     for order, cum in ((600, 10), (601, 2)):

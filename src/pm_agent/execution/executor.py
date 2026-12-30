@@ -296,6 +296,7 @@ class Executor:
                     ids = await self._broker.place_exit(p)
                     if len(ids) == 2:
                         self._exit_stops[p.id] = (ids[1], sum(o.qty - o.filled for o in stops))
+                        self._stop_px[ids[1]] = stops[0].price
                     self._store.log_event("order_placed", {"id": p.id, "kind": p.kind,
                                                            "orders": ids})
                     self._store.transition(p.id, {"executing"}, "working",
@@ -614,6 +615,7 @@ class Executor:
                                f"{ev.qty:g} @ {ev.price:g}")
             return
         sym = p.instrument.symbol
+        oca = self._exit_stops.get(p.id)  # (stop sent with this exit, qty it covered)
         if ev.kind == "stop":  # the entry's protective stop: stopped out
             await self._notify(f"STOP filled {sym}: {ev.qty:g} @ {ev.price:g} "
                                f"({ev.cum_qty:g} so far)")
@@ -630,6 +632,10 @@ class Executor:
         if (check_stop and ev.kind == "entry" and p.kind == "entry"
                 and p.instrument.kind in _BRACKET_KINDS and p.stop_price is not None):
             await self._check_entry_stop(p)
+        if check_stop and p.kind == "trim" and ev.kind == "exit":
+            # IB may shrink the OCA stop by more than the trim sold: cover what is left.
+            await self._cover(p.instrument, "trim fill left the holding uncovered",
+                              price_hint=self._stop_px.get(oca[0]) if oca else None)
 
     async def _check_entry_stop(self, p: Proposal) -> None:
         """The holding must be covered after an entry fill: raise or re-arm if short."""

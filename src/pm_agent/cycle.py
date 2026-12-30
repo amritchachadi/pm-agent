@@ -36,7 +36,6 @@ from pm_agent.approval.format import truncate
 from pm_agent.approval.lifecycle import Approvals, Notifier
 from pm_agent.brain import pm
 from pm_agent.brain.client import LLM
-from pm_agent.broker import ib
 from pm_agent.broker.base import Broker
 from pm_agent.config import Settings
 from pm_agent.data.backdrop import Backdrop, build_backdrop, spx_bars
@@ -806,13 +805,6 @@ class PMCycle:
                                                "reason": action.reason})
             await self._notify(f"PM suggests moving stop on {sym} to {action.new_stop:g} "
                                f"(advisory, nothing sent): {action.reason}")
-            return
-        if action.action == "trim" and not ib.TRIMS_ENABLED:
-            self._store.log_event("advisory", {"symbol": sym, "entry": e.id,
-                                               "action": "trim", "new_stop": None,
-                                               "reason": action.reason})
-            await self._notify(f"PM suggests trimming {sym} (advisory, nothing sent; "
-                               f"trims are disabled): {action.reason}")
             return
 
         await self._propose_close(pos, held, e, action.action)

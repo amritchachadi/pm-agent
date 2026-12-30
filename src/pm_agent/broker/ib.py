@@ -97,9 +97,6 @@ _IV_WAIT_S = 4.0
 STOP_CANCEL_TIMEOUT_S = 10.0  # how long place_exit waits for IB to confirm a stop cancel
 OCA_REDUCE_WITH_BLOCK = 2  # IB ocaType: a fill on one order reduces the others
 _PLACE_STOP_KINDS = {"STK", "FUT", "FOP"}
-# IB documents ocaType 2 as "reduce with block", possibly proportionally: a trim could
-# then leave part of the position without a stop. Off until verified on paper.
-TRIMS_ENABLED = False
 
 
 # --- small helpers ----------------------------------------------------------------------
@@ -981,8 +978,6 @@ class IBBroker:
     async def place_exit(self, p: Proposal) -> list[int]:
         """See ``Broker.place_exit``: [exit_id] or [exit_id, new_stop_id]."""
         self._guard_mode("place_exit")
-        if p.kind == "trim" and not TRIMS_ENABLED:
-            raise ExitAborted("trims disabled until OCA reduce semantics are verified on paper")
         async with self._lock(p.order_ref), self._lock(p.instrument):
             self._refuse_duplicate(role_order_ref(p.order_ref, "exit"))
             c = await self._contract(p.instrument)

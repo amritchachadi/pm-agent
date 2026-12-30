@@ -31,8 +31,7 @@ Fidelity with IBBroker: cancel/modify_stop_qty refuse non-``pm-`` orders
 working stop refuses a side or qty that does not reduce the held position (SPREADs
 counted from their legs); with a working stop it cancels it (or raises ExitAborted if ``stop_cancel_confirms`` is False or
 the stop has a fill), then opens a new stop for min(held, agent-stop coverage) plus the
-exit in one OCA group: a fill on either reduces the other. Trims raise ExitAborted
-unless ``FakeBroker(trims_enabled=True)``. place_stop refuses a qty above
+exit in one OCA group: a fill on either reduces the other. place_stop refuses a qty above
 ``stop_room(min(agent_qty, held), ...)`` (the definition IBBroker and the executor
 share) and a raw ref (``<ref>:stop`` / ``<ref>:stop2``) that is already open;
 ``raw_ref(order_id)`` gives an order's raw IB ref.
@@ -72,8 +71,7 @@ class FakeBroker:
     """
 
     def __init__(self, account: str = "DU123", nav: float = 10_000.0,
-                 mandate: Mandate | None = None, trims_enabled: bool = False) -> None:
-        self.trims_enabled = trims_enabled  # mirrors ib.TRIMS_ENABLED (off by default)
+                 mandate: Mandate | None = None) -> None:
         self.account = account
         self.nav = nav
         self.mandate = mandate
@@ -265,8 +263,6 @@ class FakeBroker:
         """[exit_id] without a working stop; else [exit_id, new_stop_id] (OCA pair).
         The new stop covers min(held, what the cancelled agent stops covered)."""
         self._guard()
-        if p.kind == "trim" and not self.trims_enabled:
-            raise ExitAborted("trims disabled until OCA reduce semantics are verified on paper")
         if self._open(p.order_ref, "exit"):
             raise RuntimeError(f"an open exit with ref {p.order_ref} already exists")
         stops = [o for o in self._orders.values()

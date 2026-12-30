@@ -749,7 +749,7 @@ async def test_concurrent_place_entry_same_ref_places_once():
     assert len(ib.placed) == 2  # one parent + its stop
 
 
-# --- fix round 2: agent coverage, trims off, unprotected window, shared deadline --------
+# --- fix round 2: agent coverage, unprotected window, shared deadline --------
 
 async def test_replacement_stop_covers_agent_qty_not_manual_shares():
     ib = OrderStub()
@@ -788,19 +788,7 @@ async def test_place_stop_capped_by_other_agent_stops():
     await broker.place_stop("pm-other", STK, 5, 95.0)
 
 
-async def test_trims_disabled_by_default():
-    ib = OrderStub()
-    held(ib)
-    working_stop(ib)
-    with pytest.raises(ExitAborted, match="trims disabled"):
-        await IBBroker(Mandate(), ib=ib).place_exit(prop(**{**EXIT, "kind": "trim", "qty": 4}))
-    assert ib.placed == [] and ib.cancelled == []
-
-
-async def test_trim_flow_when_enabled(monkeypatch):
-    import pm_agent.broker.ib as ibmod
-
-    monkeypatch.setattr(ibmod, "TRIMS_ENABLED", True)
+async def test_trim_flow():
     ib = OrderStub()
     held(ib)
     working_stop(ib)

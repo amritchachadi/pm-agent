@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime
 import pytest
 
 from pm_agent.approval.lifecycle import Approvals
-from pm_agent.broker import ib
 from pm_agent.brain.pm import JournalNote, ReviewAction
 from pm_agent.config import Limits, Mandate, Schedule, Settings
 from pm_agent.cycle import PMCycle
@@ -350,8 +349,7 @@ async def test_exit_sized_to_agent_qty_only(env):
     assert x.stop_price is None
 
 
-async def test_trim_sized_within_agent_qty(env, monkeypatch):
-    monkeypatch.setattr(ib, "TRIMS_ENABLED", True)
+async def test_trim_sized_within_agent_qty(env):
     env.agent_entry(stk("AAA"), 6)
     env.broker.add_position(pos(stk("AAA"), 16))
     env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
@@ -622,18 +620,6 @@ async def test_stock_without_quote_dropped(tmp_path):
     await e.cycle.morning()
     await e.cycle.proposals()
     assert any(d["reason"] == "no quote" for d in e.dropped())
-
-
-async def test_trim_is_advisory_while_trims_disabled(env, monkeypatch):
-    monkeypatch.setattr(ib, "TRIMS_ENABLED", False)
-    env.agent_entry(stk("AAA"), 6)
-    env.broker.add_position(pos(stk("AAA"), 6))
-    env.llm.handlers[ReviewAction] = ReviewAction(action="trim", new_stop=None, reason="r")
-    await env.cycle.review()
-    assert env.submitted() == []
-    assert any("PM suggests trimming AAA" in t for t in env.notes.texts)
-    (adv,) = env.store.list_events("advisory")
-    assert adv["action"] == "trim"
 
 
 async def test_proposals_without_morning_notifies(env):
